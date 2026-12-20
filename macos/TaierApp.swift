@@ -542,6 +542,17 @@ struct ContentView: View {
 				ScrollView {
 					if showRows {
 						VStack(spacing: 7) {
+							HStack(spacing: 8) { /* 图标表头：延迟 / 下行 / 上行 */
+								Spacer()
+								HStack(spacing: 2) { Image(systemName: "timer"); Text("ms") }
+									.foregroundStyle(Palette.dim).frame(width: 44, alignment: .trailing)
+								HStack(spacing: 2) { Image(systemName: "arrow.down"); Text("Mbps") }
+									.foregroundStyle(Palette.down).frame(width: 58, alignment: .trailing)
+								HStack(spacing: 2) { Image(systemName: "arrow.up"); Text("Mbps") }
+									.foregroundStyle(Palette.up).frame(width: 58, alignment: .trailing)
+							}
+							.font(.system(size: 9, weight: .semibold))
+							.opacity(0.8)
 							ForEach(engine.rows) { row in
 								HStack(spacing: 8) {
 									Text(row.place).frame(maxWidth: .infinity, alignment: .leading).lineLimit(1)

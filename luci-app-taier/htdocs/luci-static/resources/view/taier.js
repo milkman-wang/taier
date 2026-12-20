@@ -251,7 +251,7 @@ return view.extend({
 				E('details', { 'style': 'margin-top:.6em' }, [
 					E('summary', { 'style': 'cursor:pointer;opacity:.7' }, '高级'),
 					E('div', { 'class': 'taier-adv' }, [
-						sel(o.streams, [ [ '4', '4 条连接' ], [ '8', '8 条连接' ], [ '16', '16 条连接' ], [ '32', '32 条连接' ] ], set('streams')),
+						sel(o.streams, [ [ '1', '单线程' ], [ '4', '4 条连接' ], [ '8', '8 条连接' ], [ '16', '16 条连接' ], [ '32', '32 条连接' ] ], set('streams')),
 						E('input', { 'type': 'text', 'class': 'cbi-input-text', 'placeholder': '出口网卡（默认自动）', 'value': o.iface, 'input': set('iface') }),
 						E('label', { 'style': 'display:flex;align-items:center;gap:.3em' }, [ this.refreshEl, '重新识别线路' ])
 					])

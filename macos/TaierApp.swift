@@ -168,13 +168,12 @@ enum Choices {
 	static let cities = [("auto", "官方推荐节点"), ("default", "北京 · 上海 · 广州"), ("custom", "指定城市…")]
 	static let secs = [("4", "每个方向 4 秒"), ("8", "每个方向 8 秒"), ("15", "每个方向 15 秒")]
 	static let dir = [("both", "下行 + 上行"), ("down", "只测下行"), ("up", "只测上行")]
-	static let streams = [("1", "1 条连接"), ("4", "4 条连接"), ("8", "8 条连接"), ("16", "16 条连接"), ("32", "32 条连接")]
+	static let streams = [("1", "单线程"), ("4", "4 条连接"), ("8", "8 条连接"), ("16", "16 条连接"), ("32", "32 条连接")]
 }
 
 struct Prefs {
 	var ops, cities, custom, secs, dir, streams: String
 	var refresh: Bool
-	var single: Bool
 
 	var summary: String {
 		let o = Choices.ops.first { $0.0 == ops }?.1 ?? ""
@@ -202,7 +201,6 @@ struct Prefs {
 		if dir == "down" { a.append("-d") }
 		if dir == "up" { a.append("-u") }
 		if refresh { a.append("-r") }
-		if single && streams != "1" { a.append("-S") }
 		return a
 	}
 }
@@ -215,7 +213,6 @@ struct SettingsPanel: View {
 	@AppStorage("dir") var dir = "both"
 	@AppStorage("streams") var streams = "8"
 	@AppStorage("refresh") var refresh = false
-	@AppStorage("single") var single = false
 
 	func picker(_ sel: Binding<String>, _ items: [(String, String)]) -> some View {
 		Picker("", selection: sel) {
@@ -238,14 +235,9 @@ struct SettingsPanel: View {
 			picker($secs, Choices.secs)
 			picker($dir, Choices.dir)
 			picker($streams, Choices.streams)
-			HStack(spacing: 8) {
-				Toggle(isOn: $single) { Image(systemName: "1.circle") }
-					.toggleStyle(.button)
-					.help("加测单线程，与多线程对照")
-				Toggle(isOn: $refresh) { Image(systemName: "arrow.triangle.2.circlepath") }
-					.toggleStyle(.button)
-					.help("下次测速重新识别本机线路")
-			}
+			Toggle(isOn: $refresh) { Image(systemName: "arrow.triangle.2.circlepath") }
+				.toggleStyle(.button)
+				.help("下次测速重新识别本机线路")
 		}
 		.padding(16)
 	}
@@ -440,10 +432,9 @@ struct ContentView: View {
 	@AppStorage("streams") var streams = "8"
 	@AppStorage("refresh") var refresh = false
 	@AppStorage("lastLine") var lastLine = ""
-	@AppStorage("single") var single = false
 
 	private var prefs: Prefs {
-		Prefs(ops: ops, cities: cities, custom: custom, secs: secs, dir: dir, streams: streams, refresh: refresh, single: single)
+		Prefs(ops: ops, cities: cities, custom: custom, secs: secs, dir: dir, streams: streams, refresh: refresh)
 	}
 
 	private func fmt(_ v: Double?, _ digits: Int = 1) -> String {
@@ -471,30 +462,13 @@ struct ContentView: View {
 			.padding(.horizontal, 14)
 			.padding(.top, 2)
 
-			VStack(spacing: 8) {
+			VStack(spacing: 0) {
 				HStack {
 					Metric(icon: "arrow.down", unit: "Mbps", value: fmt(r?.down), tint: Palette.down,
 					       active: engine.running && engine.gaugeDir == "down")
 					Metric(icon: "arrow.up", unit: "Mbps", value: fmt(r?.up), tint: Palette.up,
 					       active: engine.running && engine.gaugeDir == "up")
 					Metric(icon: "timer", unit: "ms", value: fmt(r?.rtt), tint: Color.primary, active: false)
-				}
-				if single && streams != "1" {
-					HStack(spacing: 0) {
-						HStack(spacing: 4) {
-							Image(systemName: "1.circle").foregroundStyle(engine.gaugeDir == "down1" && engine.running ? Palette.down : Palette.dim)
-							Text(fmt(r?.down1)).foregroundStyle(Palette.down)
-						}
-						.frame(maxWidth: .infinity)
-						HStack(spacing: 4) {
-							Image(systemName: "1.circle").foregroundStyle(engine.gaugeDir == "up1" && engine.running ? Palette.up : Palette.dim)
-							Text(fmt(r?.up1)).foregroundStyle(Palette.up)
-						}
-						.frame(maxWidth: .infinity)
-						Color.clear.frame(maxWidth: .infinity, maxHeight: 1)
-					}
-					.font(.system(size: 14, design: .rounded))
-					.monospacedDigit()
 				}
 			}
 			.padding(.vertical, 10)

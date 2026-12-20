@@ -257,7 +257,10 @@ enum Scale {
 		return 1
 	}
 
-	static func label(_ t: Double) -> String { t >= 1000 ? "\(Int(t / 1000))k" : "\(Int(t))" }
+	static func label(_ t: Double) -> String {
+		guard t >= 1000 else { return String(Int(t)) }
+		return String(format: "%gk", t / 1000) /* 2500 → 2.5k */
+	}
 }
 
 struct Arc: Shape {
@@ -270,11 +273,17 @@ struct Arc: Shape {
 	}
 }
 
-struct Gauge: View {
+/// 数值由 SwiftUI 逐帧插值（Animatable），数字、弧线、端点始终同步
+struct Gauge: View, Animatable {
 	var value: Double
 	var up: Bool
 	var single = false
 	let size: CGFloat = 250
+
+	var animatableData: Double {
+		get { value }
+		set { value = newValue }
+	}
 
 	var body: some View {
 		let f = Scale.fraction(value)
@@ -317,7 +326,6 @@ struct Gauge: View {
 			.offset(y: 74)
 		}
 		.frame(width: size, height: size)
-		.animation(.easeOut(duration: 0.45), value: value)
 	}
 }
 
@@ -369,26 +377,28 @@ extension View {
 struct StartButton: View {
 	var action: () -> Void
 	@State private var hover = false
+	@Environment(\.accessibilityReduceMotion) private var reduceMotion
 
 	var body: some View {
 		Button(action: action) {
-			TimelineView(.animation) { tl in
-				let t = tl.date.timeIntervalSinceReferenceDate
-				let breath = (sin(t * 1.6) + 1) / 2
-				ZStack {
+			ZStack {
+				TimelineView(.animation(minimumInterval: 1.0 / 30, paused: reduceMotion)) { tl in
+					let t = reduceMotion ? 0 : tl.date.timeIntervalSinceReferenceDate
+					let breath = (sin(t * 1.6) + 1) / 2
 					Circle()
 						.stroke(AngularGradient(colors: [Palette.ring, Palette.ring.opacity(0.25), Palette.ring], center: .center),
 						        lineWidth: 2)
 						.rotationEffect(.degrees(t * 30))
 						.shadow(color: Palette.ring.opacity(0.15 + 0.2 * breath), radius: 10 + 10 * breath)
-					Text("开始")
-						.font(.system(size: 42, weight: .semibold, design: .rounded))
-						.foregroundStyle(Color.primary)
 				}
-				.frame(width: 186, height: 186)
-				.glass(Circle(), interactive: true)
-				.scaleEffect(hover ? 1.03 : 1)
+				Text("开始")
+					.font(.system(size: 42, weight: .semibold, design: .rounded))
+					.foregroundStyle(Color.primary)
 			}
+			.frame(width: 186, height: 186)
+			.glass(Circle(), interactive: true)
+			.contentShape(Circle())
+			.scaleEffect(hover && !reduceMotion ? 1.025 : 1)
 		}
 		.buttonStyle(.plain)
 		.onHover { h in withAnimation(.easeOut(duration: 0.2)) { hover = h } }
@@ -412,10 +422,13 @@ struct Metric: View {
 				Text(unit).font(.system(size: 10, weight: .medium)).opacity(0.7)
 			}
 			.foregroundStyle(active ? tint : Palette.dim)
+			.animation(.easeInOut(duration: 0.20), value: active)
 			Text(value)
 				.font(.system(size: 22, weight: .regular, design: .rounded))
 				.monospacedDigit()
 				.foregroundStyle(Color.primary.opacity(value == "—" ? 0.35 : 1))
+				.contentTransition(.opacity)
+				.animation(.easeInOut(duration: 0.16), value: value)
 		}
 		.frame(maxWidth: .infinity)
 	}
@@ -432,6 +445,7 @@ struct ContentView: View {
 	@AppStorage("streams") var streams = "8"
 	@AppStorage("refresh") var refresh = false
 	@AppStorage("lastLine") var lastLine = ""
+	@Environment(\.accessibilityReduceMotion) private var reduceMotion
 
 	private var prefs: Prefs {
 		Prefs(ops: ops, cities: cities, custom: custom, secs: secs, dir: dir, streams: streams, refresh: refresh)
@@ -445,6 +459,13 @@ struct ContentView: View {
 	var body: some View {
 		let r = engine.focus
 		let showStats = engine.running || engine.finished
+		/* 预热期（还没有实时读数）按进度推断接下来测哪个方向，颜色提前过渡 */
+		let up = engine.gauge > 0
+			? engine.gaugeDir.hasPrefix("up")
+			: dir == "up" || (dir == "both" && r?.down != nil)
+		let single = engine.gauge > 0 && engine.gaugeDir.hasSuffix("1")
+		let active = engine.running && r?.done != true && !single && (up ? r?.up == nil : r?.down == nil)
+		let showRows = engine.rows.count > 1 || engine.rows.first?.err != nil
 		VStack(spacing: 0) {
 			HStack {
 				Spacer()
@@ -464,10 +485,8 @@ struct ContentView: View {
 
 			VStack(spacing: 0) {
 				HStack {
-					Metric(icon: "arrow.down", unit: "Mbps", value: fmt(r?.down), tint: Palette.down,
-					       active: engine.running && engine.gaugeDir == "down")
-					Metric(icon: "arrow.up", unit: "Mbps", value: fmt(r?.up), tint: Palette.up,
-					       active: engine.running && engine.gaugeDir == "up")
+					Metric(icon: "arrow.down", unit: "Mbps", value: fmt(r?.down), tint: Palette.down, active: active && !up)
+					Metric(icon: "arrow.up", unit: "Mbps", value: fmt(r?.up), tint: Palette.up, active: active && up)
 					Metric(icon: "timer", unit: "ms", value: fmt(r?.rtt), tint: Color.primary, active: false)
 				}
 			}
@@ -476,19 +495,26 @@ struct ContentView: View {
 			.padding(.horizontal, 18)
 			.padding(.top, 10)
 			.opacity(showStats ? 1 : 0)
+			.animation(.easeInOut(duration: 0.22), value: showStats)
 
 			ZStack {
 				if engine.running {
 					VStack(spacing: 12) {
-						Gauge(value: engine.gauge, up: engine.gaugeDir.hasPrefix("up"), single: engine.gaugeDir.hasSuffix("1"))
-						Group {
+						Gauge(value: engine.gauge, up: up, single: single)
+							.animation(reduceMotion ? nil : .linear(duration: engine.gauge == 0 ? 0.18 : 0.46), value: engine.gauge)
+							.id(up)
+							.transition(.opacity)
+							.animation(.easeInOut(duration: 0.20), value: up)
+						ZStack {
 							if let r, r.rtt != nil {
 								Text("\(r.place) \(r.op)").font(.system(size: 13)).foregroundStyle(Palette.dim)
+									.transition(.opacity)
 							} else {
-								ProgressView().controlSize(.small)
+								ProgressView().controlSize(.small).transition(.opacity)
 							}
 						}
 						.frame(height: 18)
+						.animation(.easeInOut(duration: 0.16), value: r?.rtt != nil)
 						Button { engine.stop() } label: {
 							Image(systemName: "stop.fill").font(.system(size: 12))
 								.frame(width: 34, height: 34)
@@ -498,43 +524,56 @@ struct ContentView: View {
 						.foregroundStyle(Palette.dim)
 						.keyboardShortcut(.cancelAction)
 					}
-					.transition(.opacity.combined(with: .scale(scale: 0.92)))
+					.transition(.opacity)
 				} else {
 					StartButton {
 						engine.start(arguments: prefs.arguments())
 						refresh = false
 					}
-					.transition(.opacity.combined(with: .scale(scale: 0.92)))
+					.offset(y: -38) /* 与仪表同一圆心，切换时不跳 */
+					.transition(reduceMotion ? .opacity : .opacity.combined(with: .scale(scale: 1.06)))
 				}
 			}
 			.frame(height: 340)
 			.padding(.top, 14)
-			.animation(.spring(response: 0.45, dampingFraction: 0.85), value: engine.running)
+			.animation(.easeInOut(duration: 0.30), value: engine.running)
 
-			if engine.rows.count > 1 || engine.rows.first?.err != nil {
-				VStack(spacing: 7) {
-					ForEach(engine.rows) { row in
-						HStack(spacing: 8) {
-							Text(row.place).frame(maxWidth: .infinity, alignment: .leading).lineLimit(1)
-							Text(row.op).foregroundStyle(Palette.dim)
-							if let e = row.err {
-								Text(e).foregroundStyle(Palette.dim).frame(width: 170, alignment: .trailing)
-							} else {
-								Text(fmt(row.rtt)).foregroundStyle(Palette.dim).frame(width: 44, alignment: .trailing)
-								Text(fmt(row.down)).foregroundStyle(Palette.down).frame(width: 58, alignment: .trailing)
-								Text(fmt(row.up)).foregroundStyle(Palette.up).frame(width: 58, alignment: .trailing)
+			ScrollViewReader { proxy in
+				ScrollView {
+					if showRows {
+						VStack(spacing: 7) {
+							ForEach(engine.rows) { row in
+								HStack(spacing: 8) {
+									Text(row.place).frame(maxWidth: .infinity, alignment: .leading).lineLimit(1)
+									Text(row.op).foregroundStyle(Palette.dim)
+									if let e = row.err {
+										Text(e).foregroundStyle(Palette.dim).frame(width: 170, alignment: .trailing)
+									} else {
+										Text(fmt(row.rtt)).foregroundStyle(Palette.dim).frame(width: 44, alignment: .trailing)
+										Text(fmt(row.down)).foregroundStyle(Palette.down).frame(width: 58, alignment: .trailing)
+										Text(fmt(row.up)).foregroundStyle(Palette.up).frame(width: 58, alignment: .trailing)
+									}
+								}
+								.font(.system(size: 12, design: .rounded))
+								.monospacedDigit()
+								.transition(.opacity)
 							}
 						}
-						.font(.system(size: 12, design: .rounded))
-						.monospacedDigit()
+						.padding(12)
+						.glass(RoundedRectangle(cornerRadius: 16))
+						.padding(.horizontal, 18)
+						.transition(.opacity)
 					}
 				}
-				.padding(12)
-				.glass(RoundedRectangle(cornerRadius: 16))
-				.padding(.horizontal, 18)
+				.scrollBounceBehavior(.basedOnSize)
+				.animation(.easeInOut(duration: 0.18), value: showRows)
+				.animation(.easeInOut(duration: 0.18), value: engine.rows.count)
+				.onChange(of: engine.rows.last?.id) { _, id in
+					guard showRows, let id else { return }
+					withAnimation(reduceMotion ? nil : .easeOut(duration: 0.20)) { proxy.scrollTo(id, anchor: .bottom) }
+				}
 			}
-
-			Spacer(minLength: 8)
+			.padding(.bottom, 8)
 
 			Button { if !engine.running { showSettings = true } } label: {
 				HStack(spacing: 10) {
@@ -566,8 +605,10 @@ struct ContentView: View {
 			ZStack {
 				BackdropBlur()
 				LinearGradient(colors: [Palette.tintTop.opacity(0.55), Palette.tintBottom.opacity(0.72)], startPoint: .top, endPoint: .bottom)
-				RadialGradient(colors: [(engine.gaugeDir.hasPrefix("up") && engine.running ? Palette.up : Palette.down).opacity(engine.running ? 0.12 : 0.05), .clear],
+				RadialGradient(colors: [(engine.running && up ? Palette.up : Palette.down).opacity(engine.running ? 0.12 : 0.05), .clear],
 				               center: .init(x: 0.5, y: 0.45), startRadius: 10, endRadius: 260)
+					.animation(.easeInOut(duration: 0.26), value: up)
+					.animation(.easeInOut(duration: 0.26), value: engine.running)
 			}
 			.ignoresSafeArea()
 		)

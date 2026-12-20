@@ -73,7 +73,8 @@ taier -l                      # 列出内置节点
 | `-a` | 配合 `-c`，在这些城市里自动挑最近的节点 |
 | `-o 运营商` | `ct` `cu` `cm` `edu` `cbn` `other` 或 `all`；默认只测本机运营商，识别失败或用 `-c` 时为 `ct,cu,cm` |
 | `-r` | 重新识别线路、刷新缓存 |
-| `-s IP:端口` | 直接测指定节点 |
+| `-6` | 用 IPv6 节点测（官方推荐接口 ipv6=1，退路是内置的 89 个 v6 节点；只支持自动选点和 `-s`） |
+| `-s IP:端口` | 直接测指定节点，IPv6 写成 `[地址]:端口` |
 | `-n 流数` | 并发连接数，默认 8（1–32） |
 | `-t 秒` / `-w 秒` | 每个方向计时秒数（默认 4）/ 不计入结果的预热秒数（默认 1） |
 | `-d` / `-u` | 只测下行 / 只测上行 |
@@ -102,7 +103,7 @@ taier -l                      # 列出内置节点
 
 ## macOS App
 
-`macos/` 是 SwiftUI 写的原生界面（macOS 14+，arm64 / x86_64 通用），内置同一份 taier.c 编译的引擎，读 `-j` 事件驱动界面：毛玻璃窗口跟随系统浅色 / 深色，弧形仪表实时显示读数，可选单线程对照。
+`macos/` 是 SwiftUI 写的原生界面（macOS 14+，arm64 / x86_64 通用），内置同一份 taier.c 编译的引擎，读 `-j` 事件驱动界面：毛玻璃窗口跟随系统浅色 / 深色，弧形仪表实时显示读数，读数卡片里的曲线显示测速过程的稳定性，支持 IPv4 / IPv6。
 
 ```sh
 sh macos/build.sh        # 生成 macos/build/Taier.app（需要 Xcode 命令行工具）
@@ -127,7 +128,7 @@ APK=/path/to/apk sh mkapk.sh   # 打 apk 到 apk/，需要 Linux 上的 apk-tool
 ## 致谢与声明
 
 - 协议和测速方法参考 [Lowendaff/lowendaff_bench](https://github.com/Lowendaff/lowendaff_bench)（`network.taier`）和 [MiaM1ku/taierspeedtest](https://github.com/MiaM1ku/taierspeedtest)。
-- 内置节点表 `taier.json` 来自 [Lowendaff/bench_data](https://github.com/Lowendaff/bench_data)（MIT，见 [THIRD_PARTY_NOTICES](THIRD_PARTY_NOTICES)）。
+- 内置节点表 `taier.json`、`taier-ipv6.json` 来自 [Lowendaff/bench_data](https://github.com/Lowendaff/bench_data)（MIT，见 [THIRD_PARTY_NOTICES](THIRD_PARTY_NOTICES)）。
 
 本项目是基于公开逆向成果的非官方工具，与中国信息通信研究院及全球网测无关。官方协议变更后可能失效。请勿高频或批量调用，以免给测速节点和控制服务器造成负担。
 

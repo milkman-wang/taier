@@ -12,26 +12,28 @@ running() {
 
 case "$1" in
 list)
-	echo '{"start":{"ops":"str","cities":"str","streams":8,"secs":4,"dir":"str","iface":"str","refresh":false},"stop":{},"status":{"offset":0}}'
+	echo '{"start":{"ops":"str","cities":"str","streams":8,"secs":4,"dir":"str","iface":"str","refresh":false,"v6":false},"stop":{},"status":{"offset":0}}'
 	;;
 call)
 	case "$2" in
 	start)
 		read -r input
 		json_load "$input"
-		json_get_vars ops cities streams secs dir iface refresh
+		json_get_vars ops cities streams secs dir iface refresh v6
 		if running; then
 			echo '{"error":"running"}'
 			exit 0
 		fi
 		set -- -j
 		case "$ops" in '' | *[!a-z,]*) ;; *) set -- "$@" -o "$ops" ;; esac
+		[ "$v6" = 1 ] && cities=""  # IPv6 只支持自动选点
 		case "$cities" in '' | *[!a-z0-9,-]*) ;; *) set -- "$@" -c "$cities" ;; esac
 		case "$streams" in '' | *[!0-9]*) ;; *) set -- "$@" -n "$streams" ;; esac
 		case "$secs" in '' | *[!0-9]*) ;; *) set -- "$@" -t "$secs" ;; esac
 		case "$dir" in down) set -- "$@" -d ;; up) set -- "$@" -u ;; esac
 		case "$iface" in '' | *[!A-Za-z0-9._@-]*) ;; *) set -- "$@" -I "$iface" ;; esac
 		[ "$refresh" = 1 ] && set -- "$@" -r
+		[ "$v6" = 1 ] && set -- "$@" -6
 		: >"$LOG"
 		start-stop-daemon -S -b -m -p "$PIDF" -x /bin/sh -- -c 'exec taier "$@" </dev/null >'"$LOG"' 2>/dev/null' taier "$@"
 		echo '{"ok":true}'

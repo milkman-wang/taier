@@ -1,5 +1,6 @@
 // 三网测速 — macOS 界面。测速由内置的 taier（同仓库 taier.c）完成，这里读它 -j 输出的 JSON 事件来驱动界面。
 import AppKit
+import Charts
 import SwiftUI
 
 // MARK: - 配色
@@ -20,11 +21,21 @@ enum Palette {
 	static let up = dyn((0.86, 0.48, 0.10, 1), (1.00, 0.80, 0.54, 1))                // 琥珀
 	static let upDeep = dyn((0.96, 0.70, 0.36, 1), (0.95, 0.62, 0.36, 1))
 	static let ring = dyn((0.10, 0.14, 0.24, 0.85), (1, 1, 1, 0.95))
+	static let cardFill = dyn((1, 1, 1, 0.45), (1, 1, 1, 0.06))       // 卡片玻璃
+	static let edgeHi = dyn((1, 1, 1, 0.95), (1, 1, 1, 0.20))
+	static let edgeLo = dyn((1, 1, 1, 0.30), (1, 1, 1, 0.04))
 	static let dim = Color.primary.opacity(0.50)
 	static let faint = Color.primary.opacity(0.09)
 }
 
 // MARK: - 测速引擎（包装 taier 进程）
+
+/// 每 0.5 秒一次的实时速率采样，用来画稳定性曲线
+struct Sample: Identifiable {
+	let id: Int
+	let up: Bool
+	let mbps: Double
+}
 
 struct NodeRow: Identifiable {
 	let id: Int
@@ -36,6 +47,7 @@ struct NodeRow: Identifiable {
 	var down1: Double?
 	var up1: Double?
 	var err: String?
+	var samples: [Sample] = []
 	var done = false
 }
 
@@ -127,6 +139,9 @@ final class Engine: ObservableObject {
 		case "prog":
 			gaugeDir = ev["dir"] as? String ?? "down"
 			gauge = num("mbps") ?? 0
+			if gaugeDir == "down" || gaugeDir == "up" {
+				update(i) { $0.samples.append(Sample(id: $0.samples.count, up: gaugeDir == "up", mbps: gauge)) }
+			}
 		case "phase":
 			let v = num("mbps")
 			update(i) {
@@ -168,11 +183,12 @@ enum Choices {
 	static let cities = [("auto", "官方推荐节点"), ("default", "北京 · 上海 · 广州"), ("custom", "指定城市…")]
 	static let secs = [("4", "每个方向 4 秒"), ("8", "每个方向 8 秒"), ("15", "每个方向 15 秒")]
 	static let dir = [("both", "下行 + 上行"), ("down", "只测下行"), ("up", "只测上行")]
+	static let family = [("4", "IPv4"), ("6", "IPv6")]
 	static let streams = [("1", "单线程"), ("4", "4 条连接"), ("8", "8 条连接"), ("16", "16 条连接"), ("32", "32 条连接")]
 }
 
 struct Prefs {
-	var ops, cities, custom, secs, dir, streams: String
+	var ops, cities, custom, secs, dir, streams, family: String
 	var refresh: Bool
 
 	var summary: String {
@@ -186,7 +202,7 @@ struct Prefs {
 		let opCode = ["电信": "ct", "联通": "cu", "移动": "cm"]
 		var o = ["mine": "", "all": "ct,cu,cm", "ct": "ct", "cu": "cu", "cm": "cm"][ops] ?? ""
 		let c: String
-		switch cities {
+		switch family == "6" ? "auto" : cities { /* IPv6 只支持自动选点 */
 		case "default": c = "default"
 		case "custom": c = custom.lowercased().filter { $0.isLetter || $0.isNumber || $0 == "," || $0 == "-" }
 		default: c = ""
@@ -201,6 +217,7 @@ struct Prefs {
 		if dir == "down" { a.append("-d") }
 		if dir == "up" { a.append("-u") }
 		if refresh { a.append("-r") }
+		if family == "6" { a.append("-6") }
 		return a
 	}
 }
@@ -213,6 +230,7 @@ struct SettingsPanel: View {
 	@AppStorage("dir") var dir = "both"
 	@AppStorage("streams") var streams = "8"
 	@AppStorage("refresh") var refresh = false
+	@AppStorage("family") var family = "4"
 
 	func picker(_ sel: Binding<String>, _ items: [(String, String)]) -> some View {
 		Picker("", selection: sel) {
@@ -225,8 +243,14 @@ struct SettingsPanel: View {
 
 	var body: some View {
 		VStack(alignment: .leading, spacing: 10) {
+			Picker("", selection: $family) {
+				ForEach(Choices.family, id: \.0) { Text($0.1).tag($0.0) }
+			}
+			.labelsHidden()
+			.pickerStyle(.segmented)
+			.frame(width: 200)
 			picker($ops, Choices.ops)
-			picker($cities, Choices.cities)
+			picker($cities, Choices.cities).disabled(family == "6")
 			if cities == "custom" {
 				TextField("jiangsu,shanghai", text: $custom)
 					.textFieldStyle(.roundedBorder)
@@ -360,6 +384,14 @@ struct ClearWindow: NSViewRepresentable {
 }
 
 extension View {
+	/// 卡片用的玻璃：自己画，不随窗口焦点变化（系统玻璃失焦后会变成扁平样式加硬边）
+	func card<S: InsettableShape>(_ shape: S) -> some View {
+		self.background(shape.fill(Palette.cardFill))
+			.overlay(shape.strokeBorder(LinearGradient(colors: [Palette.edgeHi, Palette.edgeLo], startPoint: .top, endPoint: .bottom),
+			                            lineWidth: 1))
+			.shadow(color: .black.opacity(0.07), radius: 12, y: 4)
+	}
+
 	/// macOS 26+ 用 Liquid Glass，更早的系统用超薄材质
 	@ViewBuilder func glass<S: Shape>(_ shape: S, tint: Color? = nil, interactive: Bool = false) -> some View {
 		if #available(macOS 26.0, *) {
@@ -445,10 +477,11 @@ struct ContentView: View {
 	@AppStorage("streams") var streams = "8"
 	@AppStorage("refresh") var refresh = false
 	@AppStorage("lastLine") var lastLine = ""
+	@AppStorage("family") var family = "4"
 	@Environment(\.accessibilityReduceMotion) private var reduceMotion
 
 	private var prefs: Prefs {
-		Prefs(ops: ops, cities: cities, custom: custom, secs: secs, dir: dir, streams: streams, refresh: refresh)
+		Prefs(ops: ops, cities: cities, custom: custom, secs: secs, dir: dir, streams: streams, family: family, refresh: refresh)
 	}
 
 	private func fmt(_ v: Double?, _ digits: Int = 1) -> String {
@@ -483,15 +516,18 @@ struct ContentView: View {
 			.padding(.horizontal, 14)
 			.padding(.top, 2)
 
-			VStack(spacing: 0) {
+			VStack(spacing: 6) {
 				HStack {
 					Metric(icon: "arrow.down", unit: "Mbps", value: fmt(r?.down), tint: Palette.down, active: active && !up)
 					Metric(icon: "arrow.up", unit: "Mbps", value: fmt(r?.up), tint: Palette.up, active: active && up)
 					Metric(icon: "timer", unit: "ms", value: fmt(r?.rtt), tint: Color.primary, active: false)
 				}
+				StabilityChart(samples: r?.samples ?? [])
+					.frame(height: 46)
+					.padding(.horizontal, 14)
 			}
 			.padding(.vertical, 10)
-			.glass(RoundedRectangle(cornerRadius: 18))
+			.card(RoundedRectangle(cornerRadius: 18))
 			.padding(.horizontal, 18)
 			.padding(.top, 10)
 			.opacity(showStats ? 1 : 0)
@@ -571,7 +607,7 @@ struct ContentView: View {
 							}
 						}
 						.padding(12)
-						.glass(RoundedRectangle(cornerRadius: 16))
+						.card(RoundedRectangle(cornerRadius: 16))
 						.padding(.horizontal, 18)
 						.transition(.opacity)
 					}
@@ -591,7 +627,7 @@ struct ContentView: View {
 					Image(systemName: "globe.asia.australia")
 						.font(.system(size: 16, weight: .light))
 						.frame(width: 34, height: 34)
-						.glass(Circle())
+						.card(Circle())
 					Text(engine.me?.text ?? (lastLine.isEmpty ? "—" : lastLine))
 						.font(.system(size: 15, weight: .medium))
 					if let ip = engine.me?.ip, !ip.isEmpty {
@@ -611,7 +647,7 @@ struct ContentView: View {
 			.padding(.bottom, 20)
 		}
 		.foregroundStyle(Color.primary)
-		.frame(width: 390, height: 670)
+		.frame(width: 390, height: 726)
 		.background(
 			ZStack {
 				BackdropBlur()
@@ -624,6 +660,31 @@ struct ContentView: View {
 			.ignoresSafeArea()
 		)
 		.background(ClearWindow())
+	}
+}
+
+/// 稳定性曲线：下行（冰蓝）接上行（琥珀），越平越稳
+struct StabilityChart: View {
+	var samples: [Sample]
+
+	var body: some View {
+		let top = max(samples.map(\.mbps).max() ?? 1, 1) * 1.15
+		Chart(samples) { s in
+			AreaMark(x: .value("t", s.id), y: .value("v", s.mbps), series: .value("d", s.up ? "up" : "down"))
+				.foregroundStyle(LinearGradient(colors: [(s.up ? Palette.up : Palette.down).opacity(0.28), .clear],
+				                                startPoint: .top, endPoint: .bottom))
+				.interpolationMethod(.monotone)
+			LineMark(x: .value("t", s.id), y: .value("v", s.mbps), series: .value("d", s.up ? "up" : "down"))
+				.foregroundStyle(s.up ? Palette.up : Palette.down)
+				.lineStyle(StrokeStyle(lineWidth: 1.6, lineCap: .round))
+				.interpolationMethod(.monotone)
+		}
+		.chartXAxis(.hidden)
+		.chartYAxis(.hidden)
+		.chartYScale(domain: 0...top)
+		.chartXScale(domain: 0...max(Double(samples.count - 1), 1))
+		.opacity(samples.isEmpty ? 0 : 1)
+		.animation(.easeOut(duration: 0.3), value: samples.count)
 	}
 }
 

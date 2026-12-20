@@ -6,14 +6,14 @@
 
 var callStart = rpc.declare({
 	object: 'luci.taier', method: 'start',
-	params: [ 'ops', 'cities', 'streams', 'secs', 'dir', 'iface', 'refresh' ],
+	params: [ 'ops', 'cities', 'streams', 'secs', 'dir', 'iface', 'refresh', 'v6' ],
 	expect: { '': {} }
 });
 var callStop = rpc.declare({ object: 'luci.taier', method: 'stop', expect: { '': {} } });
 var callStatus = rpc.declare({ object: 'luci.taier', method: 'status', params: [ 'offset' ], expect: { '': {} } });
 
 var STORE = 'luci-app-taier';
-var DEFAULTS = { ops: 'mine', cities: 'auto', custom: '', secs: '4', dir: 'both', streams: '8', iface: '', refresh: false };
+var DEFAULTS = { fam: '4', ops: 'mine', cities: 'auto', custom: '', secs: '4', dir: 'both', streams: '8', iface: '', refresh: false };
 var OPCODE = { '电信': 'ct', '联通': 'cu', '移动': 'cm' };
 
 var CSS = [
@@ -200,7 +200,7 @@ return view.extend({
 		this.renderAll();
 		this.btn.disabled = true;
 
-		return callStart(ops, cities, +o.streams, +o.secs, o.dir, o.iface.trim(), !!o.refresh).then(function(res) {
+		return callStart(ops, cities, +o.streams, +o.secs, o.dir, o.iface.trim(), !!o.refresh, o.fam == '6').then(function(res) {
 			if (res && res.error == 'running')
 				ui.addNotification(null, E('p', '已经有一轮测速在进行'), 'info');
 			o.refresh = false;
@@ -239,6 +239,7 @@ return view.extend({
 			E('div', { 'class': 'cbi-section' }, [
 				this.meEl,
 				E('div', { 'class': 'taier-bar' }, [
+					sel(o.fam, [ [ '4', 'IPv4' ], [ '6', 'IPv6' ] ], set('fam')),
 					sel(o.ops, [ [ 'mine', '只测本机运营商' ], [ 'all', '三网都测' ], [ 'ct', '只测电信' ], [ 'cu', '只测联通' ], [ 'cm', '只测移动' ] ], set('ops')),
 					sel(o.cities, [ [ 'auto', '官方推荐节点' ], [ 'default', '北京 · 上海 · 广州' ], [ 'custom', '指定城市…' ] ], function(ev) {
 						set('cities')(ev);

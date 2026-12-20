@@ -31,7 +31,34 @@
 struct node { uint32_t ip; uint16_t port; uint8_t op; };
 #include "nodes.h"
 
-#define VERSION "0.8.0"
+/* 运行时的节点地址：IPv4 或 IPv6 */
+struct ep { uint8_t a[16]; uint16_t port; uint8_t op, v6; };
+
+static struct ep ep4(uint32_t ip, int port, int op) {
+	struct ep e = {{(uint8_t)(ip >> 24), (uint8_t)(ip >> 16), (uint8_t)(ip >> 8), (uint8_t)ip}, (uint16_t)port, (uint8_t)op, 0};
+	return e;
+}
+
+/* 文本地址（v4 或 v6）→ ep，成功返回 1 */
+static int ep_parse(const char *s, int port, int op, struct ep *e) {
+	memset(e, 0, sizeof *e);
+	e->port = port, e->op = op;
+	e->v6 = strchr(s, ':') != NULL;
+	return inet_pton(e->v6 ? AF_INET6 : AF_INET, s, e->a) == 1;
+}
+
+static const char *ep_addr(const struct ep *e, char *b, size_t n) {
+	inet_ntop(e->v6 ? AF_INET6 : AF_INET, e->a, b, n);
+	return b;
+}
+
+/* HTTP Host 头用的 "地址:端口"，v6 加方括号 */
+static void ep_host(const struct ep *e, char *b, size_t n) {
+	char a[48];
+	snprintf(b, n, e->v6 ? "[%s]:%d" : "%s:%d", ep_addr(e, a, sizeof a), e->port);
+}
+
+#define VERSION "0.9.0"
 #define MAXS 32
 #define MAXCAND 3
 #define UA_DOWN "Mozilla/5.0 (Windows NT 10.0; WOW64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/100.0.4896.60 Safari/537.36"
@@ -44,6 +71,7 @@ static const char *OPCODE[] = {"ct", "cu", "cm", "edu", "cbn", "other"};
 
 static int g_streams = 8, g_tty, g_dir = 3; /* bit0 下行 bit1 上行 */
 static int g_json, g_slot; /* -j：每行一个 JSON 事件，给 LuCI 界面用 */
+static int g_v6;                   /* -6：用 IPv6 节点 */
 static int g_single;               /* -S：多线程测完再用 1 条连接测一轮，对照 */
 static const char *g_dirname = "down";
 static double g_s1d = -1, g_s1u = -1; /* 当前节点的单线程结果 */
@@ -99,20 +127,22 @@ static void md5_hex(const char *s, char out[33]) {
 }
 
 /* ---------- 网络小工具 ---------- */
-static int mksock(uint32_t ip, int port) {
+static int mksock(const struct ep *e) {
+	int fam = e->v6 ? AF_INET6 : AF_INET;
 #ifdef __APPLE__
-	int fd = socket(AF_INET, SOCK_STREAM, 0), one = 1;
+	int fd = socket(fam, SOCK_STREAM, 0), one = 1;
 	if (fd < 0) return -1;
 	fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONBLOCK);
 	fcntl(fd, F_SETFD, FD_CLOEXEC);
 	setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof one);
 	unsigned idx = g_ifname ? if_nametoindex(g_ifname) : 0;
-	if (g_ifname && (!idx || setsockopt(fd, IPPROTO_IP, IP_BOUND_IF, &idx, sizeof idx) < 0)) {
+	if (g_ifname && (!idx || (e->v6 ? setsockopt(fd, IPPROTO_IPV6, IPV6_BOUND_IF, &idx, sizeof idx)
+	                                 : setsockopt(fd, IPPROTO_IP, IP_BOUND_IF, &idx, sizeof idx)) < 0)) {
 		close(fd);
 		return -1;
 	}
 #else
-	int fd = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0), one = 1;
+	int fd = socket(fam, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0), one = 1;
 	if (fd < 0) return -1;
 	if (g_ifname && setsockopt(fd, SOL_SOCKET, SO_BINDTODEVICE, g_ifname, strlen(g_ifname) + 1) < 0) {
 		close(fd);
@@ -120,8 +150,24 @@ static int mksock(uint32_t ip, int port) {
 	}
 #endif
 	setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
-	struct sockaddr_in a = {.sin_family = AF_INET, .sin_port = htons(port), .sin_addr.s_addr = htonl(ip)};
-	if (connect(fd, (struct sockaddr *)&a, sizeof a) < 0 && errno != EINPROGRESS) {
+	struct sockaddr_storage ss;
+	socklen_t sl;
+	memset(&ss, 0, sizeof ss);
+	if (e->v6) {
+		struct sockaddr_in6 *a = (struct sockaddr_in6 *)&ss;
+		a->sin6_family = AF_INET6, a->sin6_port = htons(e->port);
+		memcpy(&a->sin6_addr, e->a, 16);
+		sl = sizeof *a;
+	} else {
+		struct sockaddr_in *a = (struct sockaddr_in *)&ss;
+		a->sin_family = AF_INET, a->sin_port = htons(e->port);
+		memcpy(&a->sin_addr, e->a, 4);
+		sl = sizeof *a;
+	}
+#ifdef __APPLE__
+	ss.ss_len = sl;
+#endif
+	if (connect(fd, (struct sockaddr *)&ss, sl) < 0 && errno != EINPROGRESS) {
 		close(fd);
 		return -1;
 	}
@@ -134,9 +180,9 @@ static int sock_err(int fd) {
 	return getsockopt(fd, SOL_SOCKET, SO_ERROR, &e, &l) ? errno : e;
 }
 
-static int connect_wait(uint32_t ip, int port, int ms, double *rtt) {
+static int connect_wait(const struct ep *e, int ms, double *rtt) {
 	double t0 = now();
-	int fd = mksock(ip, port);
+	int fd = mksock(e);
 	if (fd < 0) return -1;
 	struct pollfd p = {fd, POLLOUT, 0};
 	if (poll(&p, 1, ms) != 1 || sock_err(fd)) {
@@ -148,9 +194,9 @@ static int connect_wait(uint32_t ip, int port, int ms, double *rtt) {
 }
 
 /* 发一个短请求、读到对端关闭，返回 body（已去掉首尾空白），失败返回 NULL */
-static char *http_simple(uint32_t ip, int port, const char *req, char *buf, int cap, int ms) {
+static char *http_simple(const struct ep *e, const char *req, char *buf, int cap, int ms) {
 	double dl = now() + ms / 1e3;
-	int fd = connect_wait(ip, port, ms, NULL), n = 0;
+	int fd = connect_wait(e, ms, NULL), n = 0;
 	if (fd < 0) return NULL;
 	if (send(fd, req, strlen(req), MSG_NOSIGNAL) != (ssize_t)strlen(req)) goto fail;
 	while (n < cap - 1) {
@@ -202,8 +248,9 @@ static void make_imei(char out[16]) {
 }
 
 /* 0=拿到 key；1=节点拒绝（resp 是原始应答）；-1=网络失败 */
-static int acquire(uint32_t ip, int port, char *key, char *resp, int with_token) {
-	char imei[16], h1[33], h2[33], tok[33] = "", s[160], req[640], buf[4096];
+static int acquire(const struct ep *e, char *key, char *resp, int with_token) {
+	char imei[16], h1[33], h2[33], tok[33] = "", s[160], req[700], buf[4096], host[64];
+	ep_host(e, host, sizeof host);
 	long ts = (long)time(NULL);
 	make_imei(imei);
 	if (with_token) {
@@ -216,10 +263,10 @@ static int acquire(uint32_t ip, int port, char *key, char *resp, int with_token)
 	}
 	snprintf(req, sizeof req,
 	         "GET /speed/dovalid?key=&flag=true&bandwidth=200&model=Android&imei=%s&time=%ld&app=globalspeed"
-	         "&token=%s&pkg=com.cnspeedtest.globalspeed HTTP/1.1\r\nHost: %s:%d\r\nUser-Agent: Mozilla/5.0\r\n"
+	         "&token=%s&pkg=com.cnspeedtest.globalspeed HTTP/1.1\r\nHost: %s\r\nUser-Agent: Mozilla/5.0\r\n"
 	         "Connection: close\r\n\r\n",
-	         imei, ts, tok, inet_ntoa((struct in_addr){htonl(ip)}), port);
-	char *b = http_simple(ip, port, req, buf, sizeof buf, 3500);
+	         imei, ts, tok, host);
+	char *b = http_simple(e, req, buf, sizeof buf, 3500);
 	if (!b) return -1;
 	snprintf(resp, 40, "%s", b);
 	if (b[0] != '1') return 1;
@@ -232,11 +279,12 @@ static int acquire(uint32_t ip, int port, char *key, char *resp, int with_token)
 	return n ? 0 : 1;
 }
 
-static void release(uint32_t ip, int port, const char *key) {
-	char req[256], buf[512];
-	snprintf(req, sizeof req, "POST /speed/dovalid?key=%s HTTP/1.1\r\nHost: %s:%d\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-	         key, inet_ntoa((struct in_addr){htonl(ip)}), port);
-	http_simple(ip, port, req, buf, sizeof buf, 2000);
+static void release(const struct ep *e, const char *key) {
+	char req[256], buf[512], host[64];
+	ep_host(e, host, sizeof host);
+	snprintf(req, sizeof req, "POST /speed/dovalid?key=%s HTTP/1.1\r\nHost: %s\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+	         key, host);
+	http_simple(e, req, buf, sizeof buf, 2000);
 }
 
 /* ---------- 多流测速 ---------- */
@@ -298,9 +346,9 @@ static void progress(const char *tag, double mbps) {
 }
 
 /* 返回 Mbps，<0 表示一条流都没跑起来 */
-static double phase(uint32_t ip, int port, const char *key, int up, const char *label) {
-	char req[1024], host[32];
-	snprintf(host, sizeof host, "%s:%d", inet_ntoa((struct in_addr){htonl(ip)}), port);
+static double phase(const struct ep *e, const char *key, int up, const char *label) {
+	char req[1024], host[64];
+	ep_host(e, host, sizeof host);
 	if (!up)
 		snprintf(req, sizeof req, "GET /speed/File(1G).dl?r=%ld&key=%s HTTP/1.1\r\nAccept: */*\r\nConnection: close\r\n"
 		         "User-Agent: " UA_DOWN "\r\nHost:%s\r\n\r\n", (long)time(NULL), key, host);
@@ -336,7 +384,7 @@ static double phase(uint32_t ip, int port, const char *key, int up, const char *
 		int np = 0;
 		for (int i = 0; i < n; i++) {
 			if (s[i].fd < 0 && s[i].fails < 5) {
-				s[i].fd = mksock(ip, port);
+				s[i].fd = mksock(e);
 				s[i].st = S_CONN, s[i].off = s[i].hl = 0, s[i].cur = 0;
 				if (s[i].fd < 0) s[i].fails++;
 			}
@@ -445,7 +493,7 @@ static void print_row(const char *place, int op, double rtt, double dn, double u
 }
 
 static void print_header(void) {
-	if (g_json) { printf("{\"ev\":\"start\",\"dir\":%d}\n", g_dir); fflush(stdout); return; }
+	if (g_json) { printf("{\"ev\":\"start\",\"dir\":%d,\"v6\":%d}\n", g_dir, g_v6); fflush(stdout); return; }
 	printf("节点%19s运营商       延迟", "");
 	if (g_dir & 1) printf("  下行 Mbps");
 	if (g_dir & 2) printf("  上行 Mbps");
@@ -455,8 +503,7 @@ static void print_header(void) {
 	fflush(stdout);
 }
 
-static uint32_t g_held_ip;
-static int g_held_port;
+static struct ep g_held;
 static char g_held_key[72];
 
 static void phase_done(const char *dir, double mbps) {
@@ -465,7 +512,7 @@ static void phase_done(const char *dir, double mbps) {
 	fflush(stdout);
 }
 
-static void test_slot(const char *const *places, int op, const struct node *cand, int nc) {
+static void test_slot(const char *const *places, int op, const struct ep *cand, int nc) {
 	char key[72], resp[48] = "", last[96] = "连不上";
 	g_slot++;
 	if (g_json) {
@@ -477,13 +524,12 @@ static void test_slot(const char *const *places, int op, const struct node *cand
 		fflush(stdout);
 	}
 	for (int i = 0; i < nc && i < MAXCAND && !g_stop; i++) {
-		uint32_t ip = cand[i].ip;
-		int port = cand[i].port;
+		const struct ep *e = &cand[i];
 		const char *place = places[i];
 		double rtt = 0, v[5];
 		int ok = 0;
 		for (int k = 0; k < 5; k++) { /* TCP 握手 5 次取中位数，躲开偶发的 SYN 重传 */
-			int fd = connect_wait(ip, port, 1500, &rtt);
+			int fd = connect_wait(e, 1500, &rtt);
 			if (fd < 0) continue;
 			close(fd);
 			int j = ok++;
@@ -492,13 +538,13 @@ static void test_slot(const char *const *places, int op, const struct node *cand
 		}
 		if (!ok) continue;
 		double med = ok & 1 ? v[ok / 2] : (v[ok / 2 - 1] + v[ok / 2]) / 2;
-		int r = acquire(ip, port, key, resp, 1);
-		if (r != 0) r = acquire(ip, port, key, resp, 0); /* 带 token 被拒时试一次空 token */
+		int r = acquire(e, key, resp, 1);
+		if (r != 0) r = acquire(e, key, resp, 0); /* 带 token 被拒时试一次空 token */
 		if (r != 0) {
 			snprintf(last, sizeof last, r < 0 ? "排队请求失败" : "节点拒绝: %.30s", resp);
 			continue;
 		}
-		g_held_ip = ip, g_held_port = port;
+		g_held = *e;
 		snprintf(g_held_key, sizeof g_held_key, "%s", key);
 		if (g_json) { /* 拿到排队名额：告诉界面实际用的节点和延迟 */
 			printf("{\"ev\":\"node\",\"i\":%d,", g_slot);
@@ -510,16 +556,16 @@ static void test_slot(const char *const *places, int op, const struct node *cand
 		double dn = -1, up = -1;
 		const char *on = op >= 0 ? OPNAME[op] : "";
 		g_s1d = g_s1u = -1;
-		if (g_dir & 1) { snprintf(tag, sizeof tag, "%s %s 下行", place, on); g_dirname = "down"; dn = phase(ip, port, key, 0, tag); phase_done("down", dn); }
-		if ((g_dir & 2) && !g_stop) { snprintf(tag, sizeof tag, "%s %s 上行", place, on); g_dirname = "up"; up = phase(ip, port, key, 1, tag); phase_done("up", up); }
+		if (g_dir & 1) { snprintf(tag, sizeof tag, "%s %s 下行", place, on); g_dirname = "down"; dn = phase(e, key, 0, tag); phase_done("down", dn); }
+		if ((g_dir & 2) && !g_stop) { snprintf(tag, sizeof tag, "%s %s 上行", place, on); g_dirname = "up"; up = phase(e, key, 1, tag); phase_done("up", up); }
 		if (g_single) { /* 单线程对照：同一个排队名额，1 条连接 */
 			int keep = g_streams;
 			g_streams = 1;
-			if ((g_dir & 1) && !g_stop) { snprintf(tag, sizeof tag, "%s %s 单线下行", place, on); g_dirname = "down1"; g_s1d = phase(ip, port, key, 0, tag); phase_done("down1", g_s1d); }
-			if ((g_dir & 2) && !g_stop) { snprintf(tag, sizeof tag, "%s %s 单线上行", place, on); g_dirname = "up1"; g_s1u = phase(ip, port, key, 1, tag); phase_done("up1", g_s1u); }
+			if ((g_dir & 1) && !g_stop) { snprintf(tag, sizeof tag, "%s %s 单线下行", place, on); g_dirname = "down1"; g_s1d = phase(e, key, 0, tag); phase_done("down1", g_s1d); }
+			if ((g_dir & 2) && !g_stop) { snprintf(tag, sizeof tag, "%s %s 单线上行", place, on); g_dirname = "up1"; g_s1u = phase(e, key, 1, tag); phase_done("up1", g_s1u); }
 			g_streams = keep;
 		}
-		release(ip, port, key);
+		release(e, key);
 		g_held_key[0] = 0;
 		if (g_stop) return;
 		print_row(place, op, med, dn, up, NULL);
@@ -532,16 +578,15 @@ static void test_slot(const char *const *places, int op, const struct node *cand
 static short g_node_loc[NNODE];
 
 /* 并发 TCP 握手测延迟，rtt[i] 取本轮与已有值中较小者（初值 <0 表示未测通） */
-static void probe(const struct node *nds, int n, double *rtt, int ms) {
+static void probe(const struct ep *nds, int n, double *rtt, int ms) {
 	enum { BATCH = 128 };
 	for (int b = 0; b < n && !g_stop; b += BATCH) {
 		int m = n - b < BATCH ? n - b : BATCH, left = m;
 		struct pollfd pf[BATCH];
 		double t0[BATCH];
 		for (int i = 0; i < m; i++) {
-			const struct node *nd = &nds[b + i];
 			t0[i] = now();
-			pf[i].fd = mksock(nd->ip, nd->port);
+			pf[i].fd = mksock(&nds[b + i]);
 			pf[i].events = POLLOUT;
 			if (pf[i].fd < 0) left--;
 		}
@@ -657,7 +702,8 @@ static int detect(int *op, const char **prov, char *info, int cap) {
 		if (!ip) continue;
 		snprintf(req, sizeof req, "GET /dataServer/getIpLocSP.php HTTP/1.1\r\nHost: %s:%s\r\n"
 		         "User-Agent: Dalvik/2.1.0 (Linux; U; Android 14)\r\nConnection: close\r\n\r\n", CTRL[c][0], CTRL[c][1]);
-		char *b = http_simple(ip, atoi(CTRL[c][1]), req, buf, sizeof buf, 4000);
+		struct ep ce = ep4(ip, atoi(CTRL[c][1]), 0);
+		char *b = http_simple(&ce, req, buf, sizeof buf, 4000);
 		if (!b || !strchr(b, '|')) continue;
 		/* 203.0.113.10|["中国","广东","珠海","","联通"]|2|联通|2654 */
 		char *f[6] = {0}, *q = strchr(b, '[');
@@ -716,10 +762,11 @@ static int jfield(const char *p, const char *end, const char *key, char *out, in
 /* ---------- 官方推荐 + 缓存 ----------
  * 控制服务器按 IP 限频（一个 IP 短时间请求十来次就会被暂时拒绝），所以识别结果和三网推荐列表
  * 缓存在 /tmp/taier.cache，CACHE_TTL 内不再请求；每次运行仍会现场握手挑能连上的节点。 */
-#define CACHE_PATH "/tmp/taier.cache"
+#define CACHE_PATH "/tmp/taier.cache" /* IPv6 用 /tmp/taier6.cache */
 #define CACHE_TTL (3 * 86400)
 #define MAXL 16
-struct olist { int n; struct node nd[MAXL]; char name[MAXL][40]; };
+static const char *g_cache = CACHE_PATH;
+struct olist { int n; struct ep nd[MAXL]; char name[MAXL][40]; };
 static struct olist g_ol[5];
 static int g_myop = -1;
 
@@ -733,22 +780,23 @@ static int fetch_official(int op, struct olist *L) {
 		if (!ip) continue;
 		snprintf(req, sizeof req,
 		         "GET /dataServer/mobilematch_many.php?ip=%s&network=4&province=%s&city=%s&wifioper=%s&mobileoperid="
-		         "&ipv6=0&model=Android&pkg=com.cnspeedtest.globalspeed HTTP/1.1\r\nHost: %s:%s\r\n"
+		         "&ipv6=%d&model=Android&pkg=com.cnspeedtest.globalspeed HTTP/1.1\r\nHost: %s:%s\r\n"
 		         "User-Agent: Dalvik/2.1.0 (Linux; U; Android 14)\r\nConnection: close\r\n\r\n",
-		         g_myip, pv, ct, on, CTRL[c][0], CTRL[c][1]);
-		char *b = http_simple(ip, atoi(CTRL[c][1]), req, buf, sizeof buf, 5000);
+		         g_myip, pv, ct, on, g_v6, CTRL[c][0], CTRL[c][1]);
+		struct ep ce = ep4(ip, atoi(CTRL[c][1]), 0);
+		char *b = http_simple(&ce, req, buf, sizeof buf, 5000);
 		if (!b || *b != '[') continue;
 		L->n = 0;
 		for (char *o = strchr(b, '{'); o && L->n < MAXL; o = strchr(o + 1, '{')) {
-			char *e = strchr(o, '}'), hip[48], port[12], host[48];
-			struct in_addr a;
+			char *e = strchr(o, '}'), hip[64], port[12], host[48];
+			struct ep nd;
 			if (!e) break;
-			if (!jfield(o, e, "hostip", hip, sizeof hip) || !inet_aton(hip, &a) ||
-			    !jfield(o, e, "hostname", host, sizeof host) || !strstr(host, OPCN[op]))
+			if (!jfield(o, e, "hostip", hip, sizeof hip) || !jfield(o, e, "hostname", host, sizeof host) ||
+			    !strstr(host, OPCN[op]))
 				continue;
 			int pt = jfield(o, e, "port", port, sizeof port) ? atoi(port) : 65499;
-			if (pt <= 0 || pt > 65535) continue;
-			L->nd[L->n] = (struct node){ntohl(a.s_addr), (uint16_t)pt, (uint8_t)op};
+			if (pt <= 0 || pt > 65535 || !ep_parse(hip, pt, op, &nd) || nd.v6 != g_v6) continue;
+			L->nd[L->n] = nd;
 			if (!jfield(o, e, "city", L->name[L->n], 40)) snprintf(L->name[L->n], 40, "%s", host);
 			L->n++;
 		}
@@ -761,7 +809,7 @@ static int fetch_official(int op, struct olist *L) {
  * 运营商的列表为空时写一行 "<运营商> -" */
 static int cache_load(void) {
 	static char b[16384];
-	int fd = open(CACHE_PATH, O_RDONLY | O_CLOEXEC), n = fd < 0 ? 0 : read(fd, b, sizeof b - 1);
+	int fd = open(g_cache, O_RDONLY | O_CLOEXEC), n = fd < 0 ? 0 : read(fd, b, sizeof b - 1);
 	if (fd >= 0) close(fd);
 	if (n <= 0) return -1;
 	b[n] = 0;
@@ -798,12 +846,12 @@ static int cache_load(void) {
 		while (*p && *p != ' ') p++;
 		if (!*p) continue;
 		*p++ = 0;
-		struct in_addr a;
+		struct ep nd;
 		int pt = strtol(p, &p, 10);
 		while (*p == ' ') p++;
-		if (!inet_aton(ipstr, &a) || pt <= 0 || pt > 65535 || g_ol[o].n >= MAXL) continue;
+		if (pt <= 0 || pt > 65535 || !ep_parse(ipstr, pt, o, &nd) || nd.v6 != g_v6 || g_ol[o].n >= MAXL) continue;
 		struct olist *L = &g_ol[o];
-		L->nd[L->n] = (struct node){ntohl(a.s_addr), (uint16_t)pt, (uint8_t)o};
+		L->nd[L->n] = nd;
 		snprintf(L->name[L->n], 40, "%s", p);
 		L->n++;
 	}
@@ -811,7 +859,9 @@ static int cache_load(void) {
 }
 
 static void cache_save(void) {
-	int fd = open(CACHE_PATH ".tmp", O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+	char tmp[64], a[48];
+	snprintf(tmp, sizeof tmp, "%s.tmp", g_cache);
+	int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
 	if (fd < 0) return;
 	dprintf(fd, "taier2 %ld %d %s %s %s\n", (long)time(NULL), g_myop, *g_myip ? g_myip : "-",
 	        *g_prov_cn ? g_prov_cn : "-", *g_city_cn ? g_city_cn : "-");
@@ -819,14 +869,14 @@ static void cache_save(void) {
 		if (g_ol[o].n < 0) continue;
 		if (!g_ol[o].n) dprintf(fd, "%d -\n", o);
 		for (int i = 0; i < g_ol[o].n; i++)
-			dprintf(fd, "%d %s %d %s\n", o, inet_ntoa((struct in_addr){htonl(g_ol[o].nd[i].ip)}), g_ol[o].nd[i].port, g_ol[o].name[i]);
+			dprintf(fd, "%d %s %d %s\n", o, ep_addr(&g_ol[o].nd[i], a, sizeof a), g_ol[o].nd[i].port, g_ol[o].name[i]);
 	}
 	close(fd);
-	rename(CACHE_PATH ".tmp", CACHE_PATH);
+	rename(tmp, g_cache);
 }
 
 /* 从推荐列表里按顺序取前 MAXCAND 个握手能通的（例如广东移动的 9443 端口节点只有移动网内能连） */
-static int pick_official(const struct olist *L, struct node *cand, char names[][40]) {
+static int pick_official(const struct olist *L, struct ep *cand, char names[][40]) {
 	double rtt[MAXL];
 	int nc = 0;
 	if (L->n <= 0) return 0;
@@ -840,11 +890,15 @@ static int pick_official(const struct olist *L, struct node *cand, char names[][
 /* 自动选点：本机运营商排第一。按官方推荐列表（本市优先）选；
  * 拿不到的运营商（或用了 -c）改用内置节点：优先本省，并发握手探测，前 5 名复测 3 轮取最小值 */
 static void run_auto(const short *sel, int ns, int *oporder, int nop, int whole, int refresh, int ops_given) {
-	static int pool[NNODE], top[6 * 5];
-	static double rt[NNODE], rt2[6 * 5];
-	static struct node cands[6][MAXCAND], poolnd[NNODE];
+	enum { NPOOL = NNODE > NNODE6 ? NNODE : NNODE6 };
+	static int top[6 * 5];
+	static double rt[NPOOL], rt2[6 * 5];
+	static struct ep cands[6][MAXCAND], pool[NPOOL], tops[6 * 5];
+	static const char *pname[NPOOL];
 	static char names[6][MAXCAND][40];
-	int ncand[6] = {0}, np = 0, nt = 0, ok = 0;
+	char failpath[64];
+	snprintf(failpath, sizeof failpath, "%s.fail", g_cache);
+	int ncand[6] = {0}, ok = 0;
 	const char *prov = NULL;
 	char info[160] = "", miss[64] = "";
 	for (int i = 0; i < 5; i++) g_ol[i].n = -1;
@@ -853,12 +907,12 @@ static void run_auto(const short *sel, int ns, int *oporder, int nop, int whole,
 		snprintf(info, sizeof info, "%s %s %s", g_prov_cn, g_city_cn, g_myop >= 0 && g_myop < 5 ? OPCN[g_myop] : "");
 	} else {
 		struct stat st;
-		int cool = !refresh && stat(CACHE_PATH ".fail", &st) == 0 && time(NULL) - st.st_mtime < 1800;
+		int cool = !refresh && stat(failpath, &st) == 0 && time(NULL) - st.st_mtime < 1800;
 		if (g_tty && !cool) fprintf(stderr, "  识别本机线路…");
 		ok = !cool && detect(&g_myop, &prov, info, sizeof info) == 0;
 		if (g_tty) fprintf(stderr, "\r\033[K");
-		if (ok) unlink(CACHE_PATH ".fail");
-		else if (!cool && whole) close(open(CACHE_PATH ".fail", O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644));
+		if (ok) unlink(failpath);
+		else if (!cool && whole) close(open(failpath, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644));
 		if (cool) snprintf(info, sizeof info, "cool");
 	}
 	for (int i = 0; ok && !prov && i < (int)(sizeof PROV / sizeof PROV[0]); i++)
@@ -867,7 +921,7 @@ static void run_auto(const short *sel, int ns, int *oporder, int nop, int whole,
 		printf("{\"ev\":\"me\",");
 		jstr("ip", g_myip), printf(","), jstr("prov", g_prov_cn), printf(","), jstr("city", g_city_cn), printf(",");
 		jstr("op", g_myop >= 0 && g_myop < 5 ? OPCN[g_myop] : "");
-		printf("}\n");
+		printf(",\"v6\":%d}\n", g_v6);
 		fflush(stdout);
 	} else if (ok) printf("本机 %s\n", info);
 	else if (!strcmp(info, "cool")) note("本机线路识别 30 分钟内失败过，不知道自己的运营商，三网都测（-r 强制重试识别）");
@@ -894,44 +948,54 @@ static void run_auto(const short *sel, int ns, int *oporder, int nop, int whole,
 		snprintf(m, sizeof m, "%s的官方推荐节点拿不到或都连不上，改用内置节点就近选", miss);
 		note(m);
 	}
+	int np = 0, nt = 0;
 	for (int oi = 0; oi < nop; oi++) {
 		if (ncand[oi]) continue;
 		int o = oporder[oi], local = 0;
 		for (int pass = 0; pass < 2 && !local; pass++) {
+			if (g_v6) { /* v6 内置表按中文省名匹配本省 */
+				if (pass == 0 && !*g_prov_cn) continue;
+				for (int k = 0; k < NNODE6 && np < NPOOL; k++) {
+					if (NODES6[k].op != o || (pass == 0 && strcmp(NODES6[k].prov, g_prov_cn))) continue;
+					struct ep e = {{0}, NODES6[k].port, (uint8_t)o, 1};
+					memcpy(e.a, NODES6[k].a, 16);
+					pool[np] = e, pname[np++] = NODES6[k].city, local = 1;
+				}
+				continue;
+			}
 			if (pass == 0 && (!prov || !whole)) continue; /* 用户给了 -c 就不再按省收窄 */
 			for (int si = 0; si < ns; si++) {
 				const char *id = loc_id(sel[si]);
 				if (whole && (!strncmp(id, "asia", 4) || !strncmp(id, "europe", 6))) continue;
 				if (pass == 0 && !in_prov(id, prov)) continue;
-				for (int k = 0; k < NNODE; k++)
-					if (g_node_loc[k] == sel[si] && NODES[k].op == o) pool[np++] = k, local = 1;
+				for (int k = 0; k < NNODE && np < NPOOL; k++)
+					if (g_node_loc[k] == sel[si] && NODES[k].op == o)
+						pool[np] = ep4(NODES[k].ip, NODES[k].port, o), pname[np++] = id, local = 1;
 			}
 		}
 	}
 	if (np) {
 		if (g_tty) fprintf(stderr, "  探测 %d 个节点…", np);
 		for (int i = 0; i < np; i++) rt[i] = -1;
-		for (int i = 0; i < np; i++) poolnd[i] = NODES[pool[i]];
-		probe(poolnd, np, rt, 1000);
+		probe(pool, np, rt, 1000);
 		for (int oi = 0; oi < nop; oi++) {
 			int id[5], n = 0;
 			double v[5];
 			for (int i = 0; i < np; i++)
-				if (NODES[pool[i]].op == oporder[oi] && rt[i] >= 0) topk(id, v, &n, 5, pool[i], rt[i]);
+				if (pool[i].op == oporder[oi] && rt[i] >= 0) topk(id, v, &n, 5, i, rt[i]);
 			for (int i = 0; i < n; i++) top[nt++] = id[i];
 		}
-		for (int i = 0; i < nt; i++) rt2[i] = -1;
-		for (int i = 0; i < nt; i++) poolnd[i] = NODES[top[i]];
-		for (int r = 0; r < 3 && !g_stop; r++) probe(poolnd, nt, rt2, 1000);
+		for (int i = 0; i < nt; i++) rt2[i] = -1, tops[i] = pool[top[i]];
+		for (int r = 0; r < 3 && !g_stop; r++) probe(tops, nt, rt2, 1000);
 		if (g_tty) fprintf(stderr, "\r\033[K");
 		for (int oi = 0; oi < nop; oi++) {
 			if (ncand[oi]) continue;
 			int id[MAXCAND];
 			double v[MAXCAND];
 			for (int i = 0; i < nt; i++)
-				if (NODES[top[i]].op == oporder[oi] && rt2[i] >= 0) topk(id, v, &ncand[oi], MAXCAND, top[i], rt2[i]);
+				if (tops[i].op == oporder[oi] && rt2[i] >= 0) topk(id, v, &ncand[oi], MAXCAND, top[i], rt2[i]);
 			for (int i = 0; i < ncand[oi]; i++)
-				cands[oi][i] = NODES[id[i]], snprintf(names[oi][i], 40, "%s", loc_id(g_node_loc[id[i]]));
+				cands[oi][i] = pool[id[i]], snprintf(names[oi][i], 40, "%s", pname[id[i]]);
 		}
 	}
 	print_header();
@@ -955,7 +1019,8 @@ static void usage(void) {
 	       "  -r        重新识别线路、刷新推荐节点缓存（" CACHE_PATH "，默认 3 天有效）\n"
 	       "  -o 运营商 ct,cu,cm,edu,cbn,other 或 all，逗号分隔（本机运营商排第一）；\n"
 	       "            默认只测本机运营商，识别失败或用 -c 时默认 ct,cu,cm\n"
-	       "  -s IP:端口 直接测某个节点\n"
+	       "  -6        用 IPv6 节点测（只支持自动选点和 -s）\n"
+	       "  -s IP:端口 直接测某个节点（IPv6 写成 [地址]:端口）\n"
 	       "  -n 流数   默认 8（1-%d）\n"
 	       "  -t 秒     每个方向计时秒数，默认 4\n"
 	       "  -w 秒     预热秒数（不计入），默认 1\n"
@@ -969,7 +1034,7 @@ static void usage(void) {
 int main(int argc, char **argv) {
 	const char *cities = NULL, *ops = "ct,cu,cm", *direct = NULL;
 	int opt, list = 0, autosel = 0, refresh = 0, ops_given = 0;
-	while ((opt = getopt(argc, argv, "c:o:s:n:t:w:duI:arjSlh")) != -1) {
+	while ((opt = getopt(argc, argv, "c:o:s:n:t:w:duI:arjS6lh")) != -1) {
 		switch (opt) {
 		case 'c': cities = optarg; break;
 		case 'o': ops = optarg, ops_given = 1; break;
@@ -983,6 +1048,7 @@ int main(int argc, char **argv) {
 		case 'a': autosel = 1; break;
 		case 'r': refresh = 1; break;
 		case 'S': g_single = 1; break;
+		case '6': g_v6 = 1, g_cache = "/tmp/taier6.cache"; break;
 		case 'j': g_json = 1; break;
 		case 'l': list = 1; break;
 		default: usage(); return opt == 'h' ? 0 : 2;
@@ -1025,6 +1091,7 @@ int main(int argc, char **argv) {
 	sigaction(SIGTERM, &sa, NULL);
 	signal(SIGPIPE, SIG_IGN);
 
+	if (g_v6 && cities) { fprintf(stderr, "IPv6 只支持自动选点（不能用 -c）\n"); return 2; }
 	short sel[NLOC];
 	int ns = 0, whole = 0;
 	if (!direct) {
@@ -1054,14 +1121,19 @@ int main(int argc, char **argv) {
 	}
 
 	if (direct) {
-		char host[64];
+		char host[80], *h = host;
 		snprintf(host, sizeof host, "%s", direct);
+		int port = 65499;
 		char *colon = strrchr(host, ':');
-		int port = colon ? atoi(colon + 1) : 65499;
-		if (colon) *colon = 0;
-		struct in_addr a;
-		if (!inet_aton(host, &a) || port <= 0 || port > 65535) { fprintf(stderr, "地址无效: %s\n", direct); return 2; }
-		struct node nd = {ntohl(a.s_addr), (uint16_t)port, 5};
+		if (*h == '[') { /* [v6]:端口 */
+			char *rb = strchr(h, ']');
+			if (rb) *rb = 0, port = rb[1] == ':' ? atoi(rb + 2) : port;
+			h++;
+		} else if (colon && strchr(host, ':') == colon) { /* v4:端口 */
+			*colon = 0, port = atoi(colon + 1);
+		}
+		struct ep nd;
+		if (port <= 0 || port > 65535 || !ep_parse(h, port, 5, &nd)) { fprintf(stderr, "地址无效: %s\n", direct); return 2; }
 		const char *places[1] = {direct};
 		print_header();
 		test_slot(places, -1, &nd, 1);
@@ -1072,16 +1144,16 @@ int main(int argc, char **argv) {
 		for (int si = 0; si < ns && !g_stop; si++) {
 			int li = sel[si], base = loc_first_node(li);
 			for (int oi = 0; oi < nop && !g_stop; oi++) {
-				struct node cand[MAXCAND];
+				struct ep cand[MAXCAND];
 				int nc = 0;
 				for (int j = 0; j < LOC_N[li] && nc < MAXCAND; j++)
-					if (NODES[base + j].op == oporder[oi]) cand[nc++] = NODES[base + j];
+					if (NODES[base + j].op == oporder[oi]) cand[nc++] = ep4(NODES[base + j].ip, NODES[base + j].port, oporder[oi]);
 				const char *places[MAXCAND] = {loc_id(li), loc_id(li), loc_id(li)};
 				if (nc) test_slot(places, oporder[oi], cand, nc);
 			}
 		}
 	}
-	if (g_stop && g_held_key[0]) release(g_held_ip, g_held_port, g_held_key);
+	if (g_stop && g_held_key[0]) release(&g_held, g_held_key);
 	if (g_tty && g_stop) fprintf(stderr, "\r\033[K");
 	if (g_json) printf("{\"ev\":\"done\",\"stopped\":%s}\n", g_stop ? "true" : "false");
 	return g_stop ? 130 : 0;

@@ -23,7 +23,7 @@
 struct node { uint32_t ip; uint16_t port; uint8_t op; };
 #include "nodes.h"
 
-#define VERSION "0.6.0"
+#define VERSION "0.7.0"
 #define MAXS 32
 #define MAXCAND 3
 #define UA_DOWN "Mozilla/5.0 (Windows NT 10.0; WOW64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/100.0.4896.60 Safari/537.36"
@@ -35,6 +35,7 @@ static const char *OPNAME[] = {"电信", "联通", "移动", "教育", "广电",
 static const char *OPCODE[] = {"ct", "cu", "cm", "edu", "cbn", "other"};
 
 static int g_streams = 8, g_tty, g_dir = 3; /* bit0 下行 bit1 上行 */
+static int g_json, g_slot, g_updir; /* -j：每行一个 JSON 事件，给 LuCI 界面用 */
 static double g_secs = 4, g_warm = 1;
 static const char *g_ifname;
 static volatile sig_atomic_t g_stop;
@@ -241,7 +242,29 @@ static void st_close(struct st *s, int up, long long *done) {
 	s->cur = 0;
 }
 
+/* JSON 字符串（内容都是程序自己的文字，只需转义引号、反斜杠和控制字符） */
+static void jstr(const char *k, const char *v) {
+	printf("\"%s\":\"", k);
+	for (; *v; v++)
+		if (*v == '"' || *v == '\\') printf("\\%c", *v);
+		else if ((unsigned char)*v < 0x20) printf(" ");
+		else putchar(*v);
+	printf("\"");
+}
+
+static void note(const char *msg) {
+	if (!g_json) { printf("%s\n", msg); return; }
+	printf("{\"ev\":\"note\",");
+	jstr("msg", msg);
+	printf("}\n");
+	fflush(stdout);
+}
+
 static void progress(const char *tag, double mbps) {
+	if (g_json) {
+		printf("{\"ev\":\"prog\",\"i\":%d,\"dir\":\"%s\",\"mbps\":%.2f}\n", g_slot, g_updir ? "up" : "down", mbps);
+		fflush(stdout);
+	}
 	if (g_tty) fprintf(stderr, "\r\033[K  %s %8.2f Mbps", tag, mbps);
 }
 
@@ -279,7 +302,7 @@ static double phase(uint32_t ip, int port, const char *key, int up, const char *
 		if (t - last_t >= 0.5) {
 			shown = (tot - last_b) * 8 / (t - last_t) / 1e6;
 			last_b = tot, last_t = t;
-			progress(label, shown);
+			if (bw >= 0) progress(label, shown); /* 预热期的数字（缓冲灌满前）不显示 */
 		}
 		int np = 0;
 		for (int i = 0; i < n; i++) {
@@ -366,6 +389,17 @@ static int id_match(const char *id, const char *tok, size_t tl) {
 
 static void print_row(const char *place, int op, double rtt, double dn, double upv, const char *err) {
 	if (g_tty) fprintf(stderr, "\r\033[K");
+	if (g_json) {
+		printf("{\"ev\":\"row\",\"i\":%d,", g_slot);
+		jstr("place", place);
+		printf(",");
+		jstr("op", op >= 0 ? OPNAME[op] : "");
+		printf(",\"rtt\":%.1f,\"down\":%.2f,\"up\":%.2f", err ? -1 : rtt, err ? -1 : dn, err ? -1 : upv);
+		if (err) printf(","), jstr("err", err);
+		printf("}\n");
+		fflush(stdout);
+		return;
+	}
 	int w = 0;
 	for (const unsigned char *c = (const unsigned char *)place; *c; c++)
 		if ((*c & 0xc0) != 0x80) w += *c >= 0xe0 ? 2 : 1;
@@ -379,6 +413,7 @@ static void print_row(const char *place, int op, double rtt, double dn, double u
 }
 
 static void print_header(void) {
+	if (g_json) { printf("{\"ev\":\"start\",\"dir\":%d}\n", g_dir); fflush(stdout); return; }
 	printf("节点%19s运营商       延迟", "");
 	if (g_dir & 1) printf("  下行 Mbps");
 	if (g_dir & 2) printf("  上行 Mbps");
@@ -390,8 +425,23 @@ static uint32_t g_held_ip;
 static int g_held_port;
 static char g_held_key[72];
 
+static void phase_done(const char *dir, double mbps) {
+	if (!g_json || g_stop) return;
+	printf("{\"ev\":\"phase\",\"i\":%d,\"dir\":\"%s\",\"mbps\":%.2f}\n", g_slot, dir, mbps);
+	fflush(stdout);
+}
+
 static void test_slot(const char *const *places, int op, const struct node *cand, int nc) {
 	char key[72], resp[48] = "", last[96] = "连不上";
+	g_slot++;
+	if (g_json) {
+		printf("{\"ev\":\"slot\",\"i\":%d,", g_slot);
+		jstr("place", places[0]);
+		printf(",");
+		jstr("op", op >= 0 ? OPNAME[op] : "");
+		printf("}\n");
+		fflush(stdout);
+	}
 	for (int i = 0; i < nc && i < MAXCAND && !g_stop; i++) {
 		uint32_t ip = cand[i].ip;
 		int port = cand[i].port;
@@ -416,10 +466,16 @@ static void test_slot(const char *const *places, int op, const struct node *cand
 		}
 		g_held_ip = ip, g_held_port = port;
 		snprintf(g_held_key, sizeof g_held_key, "%s", key);
+		if (g_json) { /* 拿到排队名额：告诉界面实际用的节点和延迟 */
+			printf("{\"ev\":\"node\",\"i\":%d,", g_slot);
+			jstr("place", place);
+			printf(",\"rtt\":%.1f}\n", med);
+			fflush(stdout);
+		}
 		char tag[64];
 		double dn = -1, up = -1;
-		if (g_dir & 1) { snprintf(tag, sizeof tag, "%s %s 下行", place, op >= 0 ? OPNAME[op] : ""); dn = phase(ip, port, key, 0, tag); }
-		if ((g_dir & 2) && !g_stop) { snprintf(tag, sizeof tag, "%s %s 上行", place, op >= 0 ? OPNAME[op] : ""); up = phase(ip, port, key, 1, tag); }
+		if (g_dir & 1) { snprintf(tag, sizeof tag, "%s %s 下行", place, op >= 0 ? OPNAME[op] : ""); g_updir = 0; dn = phase(ip, port, key, 0, tag); phase_done("down", dn); }
+		if ((g_dir & 2) && !g_stop) { snprintf(tag, sizeof tag, "%s %s 上行", place, op >= 0 ? OPNAME[op] : ""); g_updir = 1; up = phase(ip, port, key, 1, tag); phase_done("up", up); }
 		release(ip, port, key);
 		g_held_key[0] = 0;
 		if (g_stop) return;
@@ -764,9 +820,15 @@ static void run_auto(const short *sel, int ns, int *oporder, int nop, int whole,
 	}
 	for (int i = 0; ok && !prov && i < (int)(sizeof PROV / sizeof PROV[0]); i++)
 		if (!strcmp(g_prov_cn, PROV[i][0])) prov = PROV[i][1];
-	if (ok) printf("本机 %s\n", info);
-	else if (!strcmp(info, "cool")) printf("本机线路识别 30 分钟内失败过，不知道自己的运营商，三网都测（-r 强制重试识别）\n");
-	else printf("本机线路识别失败，不知道自己的运营商，三网都按内置节点就近测\n");
+	if (ok && g_json) {
+		printf("{\"ev\":\"me\",");
+		jstr("ip", g_myip), printf(","), jstr("prov", g_prov_cn), printf(","), jstr("city", g_city_cn), printf(",");
+		jstr("op", g_myop >= 0 && g_myop < 5 ? OPCN[g_myop] : "");
+		printf("}\n");
+		fflush(stdout);
+	} else if (ok) printf("本机 %s\n", info);
+	else if (!strcmp(info, "cool")) note("本机线路识别 30 分钟内失败过，不知道自己的运营商，三网都测（-r 强制重试识别）");
+	else note("本机线路识别失败，不知道自己的运营商，三网都按内置节点就近测");
 	if (!ops_given && ok && g_myop >= 0 && g_myop <= 4) oporder[0] = g_myop, nop = 1; /* 没给 -o 就只测本机运营商 */
 	for (int i = 1; i < nop; i++) /* 本机运营商提到最前 */
 		if (oporder[i] == g_myop) { memmove(oporder + 1, oporder, i * sizeof *oporder); oporder[0] = g_myop; }
@@ -784,7 +846,11 @@ static void run_auto(const short *sel, int ns, int *oporder, int nop, int whole,
 	}
 	if (dirty) cache_save();
 	if (g_tty) fprintf(stderr, "\r\033[K");
-	if (*miss) printf("%s的官方推荐节点拿不到或都连不上，改用内置节点就近选\n", miss);
+	if (*miss) {
+		char m[160];
+		snprintf(m, sizeof m, "%s的官方推荐节点拿不到或都连不上，改用内置节点就近选", miss);
+		note(m);
+	}
 	for (int oi = 0; oi < nop; oi++) {
 		if (ncand[oi]) continue;
 		int o = oporder[oi], local = 0;
@@ -852,13 +918,14 @@ static void usage(void) {
 	       "  -w 秒     预热秒数（不计入），默认 1\n"
 	       "  -d / -u   只测下行 / 只测上行\n"
 	       "  -I 网卡   绑定出口网卡（多 WAN 时用）\n"
-	       "  -l        列出内置节点\n", MAXS);
+	       "  -l        列出内置节点\n"
+	       "  -j        每行输出一个 JSON 事件（给 LuCI 界面用）\n", MAXS);
 }
 
 int main(int argc, char **argv) {
 	const char *cities = NULL, *ops = "ct,cu,cm", *direct = NULL;
 	int opt, list = 0, autosel = 0, refresh = 0, ops_given = 0;
-	while ((opt = getopt(argc, argv, "c:o:s:n:t:w:duI:arlh")) != -1) {
+	while ((opt = getopt(argc, argv, "c:o:s:n:t:w:duI:arjlh")) != -1) {
 		switch (opt) {
 		case 'c': cities = optarg; break;
 		case 'o': ops = optarg, ops_given = 1; break;
@@ -871,6 +938,7 @@ int main(int argc, char **argv) {
 		case 'I': g_ifname = optarg; break;
 		case 'a': autosel = 1; break;
 		case 'r': refresh = 1; break;
+		case 'j': g_json = 1; break;
 		case 'l': list = 1; break;
 		default: usage(); return opt == 'h' ? 0 : 2;
 		}
@@ -906,7 +974,7 @@ int main(int argc, char **argv) {
 
 	srand((unsigned)time(NULL) ^ (unsigned)getpid() << 8);
 	for (size_t i = 0; i < sizeof g_chunk; i++) g_chunk[i] = rand() >> 7;
-	g_tty = isatty(2);
+	g_tty = !g_json && isatty(2);
 	struct sigaction sa = {.sa_handler = on_sig};
 	sigaction(SIGINT, &sa, NULL);
 	sigaction(SIGTERM, &sa, NULL);
@@ -968,10 +1036,8 @@ int main(int argc, char **argv) {
 			}
 		}
 	}
-	if (g_stop) {
-		if (g_held_key[0]) release(g_held_ip, g_held_port, g_held_key);
-		if (g_tty) fprintf(stderr, "\r\033[K");
-		return 130;
-	}
-	return 0;
+	if (g_stop && g_held_key[0]) release(g_held_ip, g_held_port, g_held_key);
+	if (g_tty && g_stop) fprintf(stderr, "\r\033[K");
+	if (g_json) printf("{\"ev\":\"done\",\"stopped\":%s}\n", g_stop ? "true" : "false");
+	return g_stop ? 130 : 0;
 }

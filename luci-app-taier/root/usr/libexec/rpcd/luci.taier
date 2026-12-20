@@ -1,0 +1,63 @@
+#!/bin/sh
+# luci-app-taier 后端：在后台跑 taier -j，界面轮询读它的输出
+. /usr/share/libubox/jshn.sh
+
+LOG=/tmp/taier-luci.log
+PIDF=/var/run/taier-luci.pid
+
+running() {
+	pid=$(cat "$PIDF" 2>/dev/null)
+	[ -n "$pid" ] && [ -d "/proc/$pid" ] && grep -q taier "/proc/$pid/cmdline" 2>/dev/null
+}
+
+case "$1" in
+list)
+	echo '{"start":{"ops":"str","cities":"str","streams":8,"secs":4,"dir":"str","iface":"str","refresh":false},"stop":{},"status":{"offset":0}}'
+	;;
+call)
+	case "$2" in
+	start)
+		read -r input
+		json_load "$input"
+		json_get_vars ops cities streams secs dir iface refresh
+		if running; then
+			echo '{"error":"running"}'
+			exit 0
+		fi
+		set -- -j
+		case "$ops" in '' | *[!a-z,]*) ;; *) set -- "$@" -o "$ops" ;; esac
+		case "$cities" in '' | *[!a-z0-9,-]*) ;; *) set -- "$@" -c "$cities" ;; esac
+		case "$streams" in '' | *[!0-9]*) ;; *) set -- "$@" -n "$streams" ;; esac
+		case "$secs" in '' | *[!0-9]*) ;; *) set -- "$@" -t "$secs" ;; esac
+		case "$dir" in down) set -- "$@" -d ;; up) set -- "$@" -u ;; esac
+		case "$iface" in '' | *[!A-Za-z0-9._@-]*) ;; *) set -- "$@" -I "$iface" ;; esac
+		[ "$refresh" = 1 ] && set -- "$@" -r
+		: >"$LOG"
+		start-stop-daemon -S -b -m -p "$PIDF" -x /bin/sh -- -c 'exec taier "$@" </dev/null >'"$LOG"' 2>/dev/null' taier "$@"
+		echo '{"ok":true}'
+		;;
+	stop)
+		running && kill -INT "$(cat "$PIDF")"
+		echo '{"ok":true}'
+		;;
+	status)
+		read -r input
+		json_load "$input"
+		json_get_var offset offset
+		case "$offset" in '' | *[!0-9]*) offset=0 ;; esac
+		size=$(wc -c <"$LOG" 2>/dev/null || echo 0)
+		[ "$offset" -gt "$size" ] && offset=0
+		json_init
+		if running; then json_add_boolean running 1; else json_add_boolean running 0; fi
+		json_add_int size "$size"
+		json_add_int offset "$offset"
+		json_add_int mtime "$(date -r "$LOG" +%s 2>/dev/null || echo 0)"
+		# 只给 offset 到 size 之间的字节：读的时候文件可能还在长，多给的半行会被下次重复读
+		# 末尾补个点再去掉：$(...) 会吃掉结尾换行，前端会把最后一行当成没写完
+		log=$(tail -c +$((offset + 1)) "$LOG" 2>/dev/null | head -c $((size - offset)); echo .)
+		json_add_string log "${log%.}"
+		json_dump
+		;;
+	esac
+	;;
+esac

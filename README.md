@@ -5,6 +5,7 @@ OpenWrt 上用的轻量三网测速工具：对信通院「全球网测」（Glo
 - 纯 C 单文件，单线程 poll，无 TLS、无第三方依赖，musl 静态编译，70–130 KB
 - 默认自动识别本机线路，只测自己的运营商，按全球网测官方推荐选节点（本市优先）
 - 提供 aarch64 / x86_64 / armv7 / armv5 / mipsel / mips / riscv64 二进制，以及 opkg 用的 ipk 和 OpenWrt 25 起用的 apk
+- 附带 LuCI 界面 luci-app-taier（服务 → 三网测速）
 
 ```
 $ taier
@@ -12,6 +13,8 @@ $ taier
 节点                   运营商       延迟  下行 Mbps  上行 Mbps
 南京                   联通       2.9 ms     362.25      48.61
 ```
+
+![LuCI 界面](docs/luci.png)
 
 ## 安装
 
@@ -31,7 +34,14 @@ apk add --allow-untrusted /tmp/taier-*.apk
 apk del taier                      # 卸载
 ```
 
-两种包都装到 `/usr/bin/taier`。架构不在列表里，或者不是 OpenWrt 的系统，直接下载 `taier-<cpu>` 二进制，`chmod +x` 后运行即可（静态编译，无依赖）。
+两种包都装到 `/usr/bin/taier`。要网页界面再装 `luci-app-taier`（与架构无关，依赖 taier）：
+
+```sh
+opkg install /tmp/luci-app-taier_*_all.ipk                 # opkg
+apk add --allow-untrusted /tmp/luci-app-taier-*.apk        # apk
+```
+
+装好后刷新 LuCI，在「服务 → 三网测速」里点开始即可，结果实时刷新。架构不在列表里，或者不是 OpenWrt 的系统，直接下载 `taier-<cpu>` 二进制，`chmod +x` 后运行即可（静态编译，无依赖）。
 
 | 包架构 | 二进制 |
 |---|---|
@@ -69,6 +79,7 @@ taier -l                      # 列出内置节点
 | `-d` / `-u` | 只测下行 / 只测上行 |
 | `-I 网卡` | 绑定出口网卡 |
 | `-l` | 列出内置节点 |
+| `-j` | 每行输出一个 JSON 事件（LuCI 界面用） |
 
 ## 工作方式
 
@@ -83,6 +94,10 @@ taier -l                      # 列出内置节点
 - 下行用 `recv(MSG_TRUNC)` 在内核里直接丢弃数据，不拷贝到用户态，弱 CPU 也能测满千兆以上。
 - 上行按「已发送 − `SIOCOUTQ` 未确认字节」计数，是对端实际收到的量，不受发送缓冲影响；结束时用 `SO_LINGER 0` 直接 RST，避免残留缓冲继续占用上行、干扰下一个节点。
 - 延迟取 5 次 TCP 握手的中位数。
+
+## LuCI 界面
+
+`luci-app-taier/` 是一个 JS 视图加 rpcd 插件：`luci.taier` 的 `start` 在后台跑 `taier -j`，输出写进 `/tmp/taier-luci.log`；页面每秒调用 `status` 增量读取事件并刷新表格，`stop` 发 SIGINT（taier 会先释放排队名额再退出）。界面选项存在浏览器 localStorage 里。
 
 ## 构建
 

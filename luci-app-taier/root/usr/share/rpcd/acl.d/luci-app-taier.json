@@ -1,0 +1,15 @@
+{
+	"luci-app-taier": {
+		"description": "Grant access to taier speed test",
+		"read": {
+			"ubus": {
+				"luci.taier": [ "status" ]
+			}
+		},
+		"write": {
+			"ubus": {
+				"luci.taier": [ "start", "stop" ]
+			}
+		}
+	}
+}

@@ -35,4 +35,32 @@ CTL
 	(cd "$w" && $TAR -czf "$OLDPWD/ipk/taier_${VER}_${arch}.ipk" ./debian-binary ./data.tar.gz ./control.tar.gz)
 	rm -rf "$w"
 done
+# luci-app-taier（与架构无关）
+if [ $# -eq 0 ] || case " $* " in *" luci "*) true ;; *) false ;; esac; then
+	w=$(mktemp -d)
+	mkdir -p "$w/data/www" "$w/ctrl"
+	cp -R luci-app-taier/root/. "$w/data/"
+	cp -R luci-app-taier/htdocs/. "$w/data/www/"
+	chmod 755 "$w/data/usr/libexec/rpcd/luci.taier"
+	size=$(du -sk "$w/data" | cut -f1)
+	cat > "$w/ctrl/control" <<CTL
+Package: luci-app-taier
+Version: $VER
+Depends: taier, luci-base, rpcd
+Source: taier
+URL: https://github.com/milkman-wang/taier
+Maintainer: milkman-wang
+License: MIT
+Section: luci
+Architecture: all
+Installed-Size: $((size * 1024))
+Description: taier 三网测速的 LuCI 界面（服务 → 三网测速）
+CTL
+	install -m 755 luci-app-taier/postinst "$w/ctrl/postinst"
+	echo "2.0" > "$w/debian-binary"
+	(cd "$w/ctrl" && $TAR -czf ../control.tar.gz ./control ./postinst)
+	(cd "$w/data" && $TAR -czf ../data.tar.gz .)
+	(cd "$w" && $TAR -czf "$OLDPWD/ipk/luci-app-taier_${VER}_all.ipk" ./debian-binary ./data.tar.gz ./control.tar.gz)
+	rm -rf "$w"
+fi
 ls -l ipk

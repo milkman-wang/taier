@@ -30,4 +30,27 @@ for pair in $MAP; do
 		--output "apk/taier-$VER-$arch.apk"
 	rm -rf "$w"
 done
+# luci-app-taier（与架构无关）
+if [ $# -eq 0 ] || case " $* " in *" luci "*) true ;; *) false ;; esac; then
+	w=$(mktemp -d)
+	mkdir -p "$w/www"
+	cp -R luci-app-taier/root/. "$w/"
+	cp -R luci-app-taier/htdocs/. "$w/www/"
+	chmod 755 "$w/usr/libexec/rpcd/luci.taier"
+	SOURCE_DATE_EPOCH=0 $FR "$APK" mkpkg \
+		--info "name:luci-app-taier" \
+		--info "version:$VER" \
+		--info "description:taier 三网测速的 LuCI 界面（服务 → 三网测速）" \
+		--info "arch:noarch" \
+		--info "license:MIT" \
+		--info "origin:taier" \
+		--info "url:https://github.com/milkman-wang/taier" \
+		--info "maintainer:milkman-wang" \
+		--info "depends:taier luci-base rpcd" \
+		--script "post-install:luci-app-taier/postinst" \
+		--script "post-upgrade:luci-app-taier/postinst" \
+		--files "$w" \
+		--output "apk/luci-app-taier-$VER.apk"
+	rm -rf "$w"
+fi
 ls -l apk

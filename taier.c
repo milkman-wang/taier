@@ -58,7 +58,7 @@ static void ep_host(const struct ep *e, char *b, size_t n) {
 	snprintf(b, n, e->v6 ? "[%s]:%d" : "%s:%d", ep_addr(e, a, sizeof a), e->port);
 }
 
-#define VERSION "0.9.1"
+#define VERSION "0.9.2"
 #define MAXS 32
 #define MAXCAND 3
 #define UA_DOWN "Mozilla/5.0 (Windows NT 10.0; WOW64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/100.0.4896.60 Safari/537.36"
@@ -230,6 +230,43 @@ static char *http_simple(const struct ep *e, const char *req, char *buf, int cap
 fail:
 	close(fd);
 	return NULL;
+}
+
+/* 应用层往返延迟：同一条长连接上先发一个请求预热（经过代理时要等代理和节点建连），
+ * 再计时 n 个请求从发出到收到第一个字节。代理 / VPN 会在本机伪造 TCP 握手，握手时间不可信。
+ * 返回拿到的样本数（节点不支持长连接时为 0） */
+static int http_rtt(const struct ep *e, double *out, int n) {
+	char req[200], host[64], buf[8192];
+	ep_host(e, host, sizeof host);
+	int rl = snprintf(req, sizeof req, "GET / HTTP/1.1\r\nHost: %s\r\nUser-Agent: Mozilla/5.0\r\n\r\n", host);
+	int fd = connect_wait(e, 1500, NULL), got = 0;
+	if (fd < 0) return 0;
+	for (int k = -1; k < n && !g_stop; k++) {
+		double t0 = now(), tf = -1, dl = t0 + 2;
+		long need = -1;
+		int have = 0;
+		if (send(fd, req, rl, MSG_NOSIGNAL) != rl) break;
+		while (need < 0 || have < need) {
+			int left = (int)((dl - now()) * 1000);
+			struct pollfd p = {fd, POLLIN, 0};
+			if (left <= 0 || poll(&p, 1, left) <= 0) goto out;
+			int r = recv(fd, buf + have, sizeof buf - 1 - have, 0);
+			if (r <= 0) goto out;
+			if (tf < 0) tf = now();
+			have += r;
+			buf[have] = 0;
+			if (need < 0) {
+				char *h = strstr(buf, "\r\n\r\n"), *cl = strcasestr(buf, "content-length:");
+				if (h && (!cl || cl > h)) goto out; /* 没有长度，没法在同一连接上继续 */
+				if (h) need = (h + 4 - buf) + atol(cl + 15);
+				if (need >= (long)sizeof buf) goto out;
+			}
+		}
+		if (k >= 0) out[got++] = (tf - t0) * 1000;
+	}
+out:
+	close(fd);
+	return got;
 }
 
 /* ---------- 排队（dovalid）---------- */
@@ -526,12 +563,17 @@ static void test_slot(const char *const *places, int op, const struct ep *cand, 
 	for (int i = 0; i < nc && i < MAXCAND && !g_stop; i++) {
 		const struct ep *e = &cand[i];
 		const char *place = places[i];
-		double rtt = 0, v[5];
-		int ok = 0;
-		for (int k = 0; k < 5; k++) { /* TCP 握手 5 次取中位数，躲开偶发的 SYN 重传 */
-			int fd = connect_wait(e, 1500, &rtt);
-			if (fd < 0) continue;
-			close(fd);
+		double rtt = 0, v[5], h[5];
+		int ok = 0, nh = http_rtt(e, h, 5); /* 优先用应用层往返（代理下握手是本机伪造的） */
+		for (int k = 0; k < 5; k++) {
+			if (nh) {
+				if (k >= nh) break;
+				rtt = h[k];
+			} else { /* 节点不支持长连接：退回 TCP 握手时间 */
+				int fd = connect_wait(e, 1500, &rtt);
+				if (fd < 0) continue;
+				close(fd);
+			}
 			int j = ok++;
 			for (; j > 0 && v[j - 1] > rtt; j--) v[j] = v[j - 1];
 			v[j] = rtt;
@@ -577,29 +619,42 @@ static void test_slot(const char *const *places, int op, const struct ep *cand, 
 #define NNODE ((int)(sizeof NODES / sizeof NODES[0]))
 static short g_node_loc[NNODE];
 
-/* 并发 TCP 握手测延迟，rtt[i] 取本轮与已有值中较小者（初值 <0 表示未测通） */
+/* 并发探测：握手后发一个 HTTP 请求，收到回应的首字节才算通，rtt 取发请求到首字节的时间。
+ * 只看握手的话，代理 / VPN 下所有节点都是本机伪造的 ~1 ms，死节点也会被当成能连。
+ * rtt[i] 取本轮与已有值中较小者（初值 <0 表示未测通） */
 static void probe(const struct ep *nds, int n, double *rtt, int ms) {
 	enum { BATCH = 128 };
 	for (int b = 0; b < n && !g_stop; b += BATCH) {
 		int m = n - b < BATCH ? n - b : BATCH, left = m;
 		struct pollfd pf[BATCH];
-		double t0[BATCH];
+		double ts[BATCH];
 		for (int i = 0; i < m; i++) {
-			t0[i] = now();
 			pf[i].fd = mksock(&nds[b + i]);
 			pf[i].events = POLLOUT;
+			ts[i] = -1;
 			if (pf[i].fd < 0) left--;
 		}
 		double dl = now() + ms / 1e3;
 		while (left > 0 && !g_stop) {
 			int w = (int)((dl - now()) * 1000);
 			if (w <= 0 || poll(pf, m, w) <= 0) break;
-			double t = now();
 			for (int i = 0; i < m; i++) {
 				if (pf[i].fd < 0 || !pf[i].revents) continue;
-				if (!sock_err(pf[i].fd)) {
-					double v = (t - t0[i]) * 1000, *r = &rtt[b + i];
-					if (*r < 0 || v < *r) *r = v;
+				if (ts[i] < 0) { /* 刚连上：发请求，改等回应 */
+					char req[200], host[64];
+					ep_host(&nds[b + i], host, sizeof host);
+					int rl = snprintf(req, sizeof req, "GET / HTTP/1.1\r\nHost: %s\r\nConnection: close\r\n\r\n", host);
+					if (!sock_err(pf[i].fd) && send(pf[i].fd, req, rl, MSG_NOSIGNAL) == rl) {
+						ts[i] = now();
+						pf[i].events = POLLIN;
+						continue;
+					}
+				} else {
+					char c;
+					if (recv(pf[i].fd, &c, 1, 0) == 1) {
+						double v = (now() - ts[i]) * 1000, *r = &rtt[b + i];
+						if (*r < 0 || v < *r) *r = v;
+					}
 				}
 				close(pf[i].fd);
 				pf[i].fd = -1;

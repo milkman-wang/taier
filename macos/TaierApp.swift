@@ -469,6 +469,7 @@ struct Metric: View {
 struct ContentView: View {
 	@StateObject private var engine = Engine()
 	@State private var showSettings = false
+	@State private var chartSlots = 1 /* 本轮测速的采样容量，决定曲线横轴 */
 	@AppStorage("ops") var ops = "mine"
 	@AppStorage("cities") var cities = "auto"
 	@AppStorage("custom") var custom = ""
@@ -522,7 +523,8 @@ struct ContentView: View {
 					Metric(icon: "arrow.up", unit: "Mbps", value: fmt(r?.up), tint: Palette.up, active: active && up)
 					Metric(icon: "timer", unit: "ms", value: fmt(r?.rtt), tint: Color.primary, active: false)
 				}
-				StabilityChart(samples: r?.samples ?? [])
+				StabilityChart(samples: r?.samples ?? [], slots: chartSlots)
+					.id(r?.id)
 					.frame(height: 46)
 					.padding(.horizontal, 14)
 			}
@@ -563,7 +565,9 @@ struct ContentView: View {
 					.transition(.opacity)
 				} else {
 					StartButton {
-						engine.start(arguments: prefs.arguments())
+						let p = prefs
+						chartSlots = (Int(p.secs) ?? 4) * 2 * (p.dir == "both" ? 2 : 1)
+						engine.start(arguments: p.arguments())
 						refresh = false
 					}
 					.offset(y: -38) /* 与仪表同一圆心，切换时不跳 */
@@ -663,28 +667,90 @@ struct ContentView: View {
 	}
 }
 
-/// 稳定性曲线：下行（冰蓝）接上行（琥珀），越平越稳
+/// 稳定性曲线：下行冰蓝、上行琥珀，沿固定时间轴从左往右生长
 struct StabilityChart: View {
-	var samples: [Sample]
+	let samples: [Sample]
+	let slots: Int
+	@Environment(\.accessibilityReduceMotion) private var reduceMotion
 
 	var body: some View {
-		let top = max(samples.map(\.mbps).max() ?? 1, 1) * 1.15
-		Chart(samples) { s in
-			AreaMark(x: .value("t", s.id), y: .value("v", s.mbps), series: .value("d", s.up ? "up" : "down"))
-				.foregroundStyle(LinearGradient(colors: [(s.up ? Palette.up : Palette.down).opacity(0.28), .clear],
-				                                startPoint: .top, endPoint: .bottom))
-				.interpolationMethod(.monotone)
-			LineMark(x: .value("t", s.id), y: .value("v", s.mbps), series: .value("d", s.up ? "up" : "down"))
-				.foregroundStyle(s.up ? Palette.up : Palette.down)
-				.lineStyle(StrokeStyle(lineWidth: 1.6, lineCap: .round))
-				.interpolationMethod(.monotone)
+		Trace(samples: samples, lastX: Double(max(1, max(slots, samples.count) - 1)), progress: Double(samples.count))
+			.animation(reduceMotion ? nil : .linear(duration: 0.46), value: samples.count)
+	}
+
+	/// 当前动画帧里的显示点（不改真实采样）
+	private struct Point: Identifiable {
+		let id: Int
+		let up: Bool
+		var x: Double
+		var y: Double
+		var alpha = 1.0
+	}
+
+	/// progress 由 SwiftUI 逐帧插值：末端从上一个采样点连续长到新采样点
+	private struct Trace: View, Animatable {
+		let samples: [Sample]
+		let lastX: Double
+		var progress: Double
+
+		var animatableData: Double {
+			get { progress }
+			set { progress = newValue }
 		}
-		.chartXAxis(.hidden)
-		.chartYAxis(.hidden)
-		.chartYScale(domain: 0...top)
-		.chartXScale(domain: 0...max(Double(samples.count - 1), 1))
-		.opacity(samples.isEmpty ? 0 : 1)
-		.animation(.easeOut(duration: 0.3), value: samples.count)
+
+		private func makeFrame() -> (points: [Point], top: Double) {
+			var points: [Point] = []
+			var top = 1.0
+			for s in samples {
+				let t = min(1.0, progress - Double(s.id))
+				guard t > 0 else { break }
+				let target = s.mbps > top ? s.mbps * 1.20 : top /* 超过上限才扩纵轴，留 20% */
+				var p = Point(id: s.id, up: s.up, x: Double(s.id), y: s.mbps)
+				if t < 1 {
+					let scale = (1 - t) / top + t / target /* 屏幕高度比例线性插值，扩轴时旧线平滑下移 */
+					let end = s.mbps / target
+					if let a = points.last, a.up == s.up {
+						p.x = a.x + t
+						p.y = ((1 - t) * (a.y / top) + t * end) / scale
+					} else { /* 每个方向的第一个点单独淡入，不跨方向连线 */
+						p.y = end / scale
+						p.alpha = min(1, t * 3)
+					}
+					top = 1 / scale
+				} else {
+					top = target
+				}
+				points.append(p)
+			}
+			return (points, top)
+		}
+
+		var body: some View {
+			let frame = makeFrame()
+			let lastDown = frame.points.last(where: { !$0.up })?.id
+			Chart(frame.points) { p in
+				let color = p.up ? Palette.up : Palette.down
+				let series = p.up ? "up" : "down"
+				AreaMark(x: .value("t", p.x), y: .value("v", p.y), series: .value("d", series), stacking: .unstacked)
+					.foregroundStyle(LinearGradient(colors: [color.opacity(0.24), .clear], startPoint: .top, endPoint: .bottom))
+					.interpolationMethod(.monotone)
+				LineMark(x: .value("t", p.x), y: .value("v", p.y), series: .value("d", series))
+					.foregroundStyle(color)
+					.lineStyle(StrokeStyle(lineWidth: 1.6, lineCap: .round))
+					.interpolationMethod(.monotone)
+				if p.id == lastDown || p.id == frame.points.last?.id {
+					PointMark(x: .value("t", p.x), y: .value("v", p.y))
+						.symbolSize(18)
+						.foregroundStyle(color)
+						.opacity(p.alpha)
+				}
+			}
+			.chartXAxis(.hidden)
+			.chartYAxis(.hidden)
+			.chartXScale(domain: 0.0...lastX, range: .plotDimension(startPadding: 3, endPadding: 3))
+			.chartYScale(domain: 0.0...frame.top, range: .plotDimension(startPadding: 3, endPadding: 3))
+			.transaction { $0.animation = nil } /* 插值已由 Trace 完成，Charts 不再另做动画 */
+		}
 	}
 }
 

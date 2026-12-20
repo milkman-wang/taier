@@ -5,8 +5,8 @@
 set -e
 cd "$(dirname "$0")"
 VER=$(sed -n 's/^#define VERSION "\(.*\)"/\1/p' taier.c)-1
-MAP="aarch64_cortex-a53:aarch64 aarch64_cortex-a72:aarch64 aarch64_generic:aarch64 x86_64:x86_64
-arm_cortex-a7_neon-vfpv4:armv7 mipsel_24kc:mipsel mips_24kc:mips riscv64_riscv64:riscv64"
+MAP="aarch64_cortex-a53:aarch64 aarch64_cortex-a72:aarch64 aarch64_cortex-a76:aarch64 aarch64_generic:aarch64 x86_64:x86_64
+arm_cortex-a7_neon-vfpv4:armv7 mipsel_24kc:mipsel mipsel_24kc_24kf:mipsel mipsel_74kc:mipsel mips_24kc:mips riscv64_generic:riscv64"
 export COPYFILE_DISABLE=1
 TAR="tar --uid 0 --gid 0 --uname root --gname root --no-xattrs --format ustar"
 mkdir -p ipk

@@ -1,5 +1,6 @@
 dist/
 ipk/
+apk/
 NOTES.local.md
 .DS_Store
 *.o

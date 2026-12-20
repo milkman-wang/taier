@@ -4,7 +4,7 @@ OpenWrt 上用的轻量三网测速工具：对信通院「全球网测」（Glo
 
 - 纯 C 单文件，单线程 poll，无 TLS、无第三方依赖，musl 静态编译，70–130 KB
 - 默认自动识别本机线路，只测自己的运营商，按全球网测官方推荐选节点（本市优先）
-- 提供 aarch64 / x86_64 / armv7 / armv5 / mipsel / mips / riscv64 二进制和 opkg ipk
+- 提供 aarch64 / x86_64 / armv7 / armv5 / mipsel / mips / riscv64 二进制，以及 opkg 用的 ipk 和 OpenWrt 25 起用的 apk
 
 ```
 $ taier
@@ -15,14 +15,33 @@ $ taier
 
 ## 安装
 
-从 [Releases](../../releases) 下载对应架构的 ipk（`opkg print-architecture` 查看路由器架构）：
+从 [Releases](../../releases) 下载对应架构的包，`opkg print-architecture` 或 `cat /etc/apk/arch` 可以看路由器架构。
+
+OpenWrt 24.10 及更早版本用 opkg 安装 ipk：
 
 ```sh
-opkg install /tmp/taier_*.ipk      # 装到 /usr/bin/taier
+opkg install /tmp/taier_*.ipk
 opkg remove taier                  # 卸载
 ```
 
-不用 opkg 的系统（如 OpenWrt 25 起的 apk）直接下载 `taier-<架构>` 二进制，`chmod +x` 后运行即可。
+OpenWrt 25.12 起改用 apk。包没有签名，需要加 `--allow-untrusted`：
+
+```sh
+apk add --allow-untrusted /tmp/taier-*.apk
+apk del taier                      # 卸载
+```
+
+两种包都装到 `/usr/bin/taier`。架构不在列表里，或者不是 OpenWrt 的系统，直接下载 `taier-<cpu>` 二进制，`chmod +x` 后运行即可（静态编译，无依赖）。
+
+| 包架构 | 二进制 |
+|---|---|
+| aarch64_cortex-a53 / a72 / a76 / aarch64_generic | taier-aarch64 |
+| x86_64 | taier-x86_64 |
+| arm_cortex-a7_neon-vfpv4 | taier-armv7 |
+| mipsel_24kc / mipsel_24kc_24kf / mipsel_74kc | taier-mipsel |
+| mips_24kc | taier-mips |
+| riscv64_generic | taier-riscv64 |
+| —（ARMv5 等老设备） | taier-armv5 |
 
 ## 用法
 
@@ -72,6 +91,7 @@ taier -l                      # 列出内置节点
 ```sh
 sh build.sh       # 编译全部架构到 dist/
 sh mkipk.sh       # 打 ipk 到 ipk/；也可只打指定架构：sh mkipk.sh aarch64_cortex-a53
+APK=/path/to/apk sh mkapk.sh   # 打 apk 到 apk/，需要 Linux 上的 apk-tools v3（如 Alpine 的 apk.static），非 root 需要 fakeroot
 ```
 
 更新内置节点表：用 [Lowendaff/bench_data](https://github.com/Lowendaff/bench_data) 最新的 `servers/taier.json` 替换本目录的 `taier.json`，运行 `python3 gen_nodes.py taier.json` 生成 `nodes.h` 后重新构建。

@@ -1,0 +1,626 @@
+// 三网测速 — macOS 界面。测速由内置的 taier（同仓库 taier.c）完成，这里读它 -j 输出的 JSON 事件来驱动界面。
+import AppKit
+import SwiftUI
+
+// MARK: - 配色
+
+/// 随系统浅色 / 深色自动切换的颜色
+func dyn(_ light: (Double, Double, Double, Double), _ dark: (Double, Double, Double, Double)) -> Color {
+	Color(nsColor: NSColor(name: nil) { ap in
+		let c = ap.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua ? dark : light
+		return NSColor(srgbRed: c.0, green: c.1, blue: c.2, alpha: c.3)
+	})
+}
+
+enum Palette {
+	static let tintTop = dyn((0.93, 0.95, 0.99, 0.45), (0.07, 0.10, 0.18, 0.55))     // 玻璃底色
+	static let tintBottom = dyn((0.86, 0.90, 0.97, 0.55), (0.03, 0.05, 0.10, 0.72))
+	static let down = dyn((0.16, 0.42, 0.86, 1), (0.56, 0.77, 1.00, 1))              // 冰蓝
+	static let downDeep = dyn((0.42, 0.62, 0.96, 1), (0.35, 0.55, 0.93, 1))
+	static let up = dyn((0.86, 0.48, 0.10, 1), (1.00, 0.80, 0.54, 1))                // 琥珀
+	static let upDeep = dyn((0.96, 0.70, 0.36, 1), (0.95, 0.62, 0.36, 1))
+	static let ring = dyn((0.10, 0.14, 0.24, 0.85), (1, 1, 1, 0.95))
+	static let dim = Color.primary.opacity(0.50)
+	static let faint = Color.primary.opacity(0.09)
+}
+
+// MARK: - 测速引擎（包装 taier 进程）
+
+struct NodeRow: Identifiable {
+	let id: Int
+	var place: String
+	var op: String
+	var rtt: Double?
+	var down: Double?
+	var up: Double?
+	var down1: Double?
+	var up1: Double?
+	var err: String?
+	var done = false
+}
+
+@MainActor
+final class Engine: ObservableObject {
+	@Published var running = false
+	@Published var rows: [NodeRow] = []
+	@Published var notes: [String] = []
+	@Published var current: Int?
+	@Published var gauge: Double = 0
+	@Published var gaugeDir = "down"
+	@Published var me: (text: String, ip: String)?
+	@Published var finished = false
+
+	private var proc: Process?
+	private var buffer = Data()
+
+	var focus: NodeRow? {
+		if let c = current, let r = rows.first(where: { $0.id == c }) { return r }
+		return rows.first
+	}
+
+	func start(arguments: [String]) {
+		guard !running, let exe = Bundle.main.url(forAuxiliaryExecutable: "taier-cli") else { return }
+		rows = []; notes = []; current = nil; gauge = 0; gaugeDir = "down"; finished = false; buffer = Data()
+		let p = Process()
+		p.executableURL = exe
+		p.arguments = ["-j"] + arguments
+		let pipe = Pipe()
+		p.standardOutput = pipe
+		p.standardError = FileHandle.nullDevice
+		pipe.fileHandleForReading.readabilityHandler = { [weak self] h in
+			let data = h.availableData
+			DispatchQueue.main.async { MainActor.assumeIsolated { self?.consume(data) } } /* 保证事件按顺序处理 */
+		}
+		p.terminationHandler = { [weak self] _ in
+			DispatchQueue.main.async { MainActor.assumeIsolated {
+				guard let self else { return }
+				pipe.fileHandleForReading.readabilityHandler = nil
+				self.consume(pipe.fileHandleForReading.readDataToEndOfFile())
+				self.running = false
+				self.finished = true
+				self.gauge = 0
+				self.proc = nil
+			} }
+		}
+		do {
+			try p.run()
+			proc = p
+			running = true
+		} catch {
+			notes = ["无法启动测速程序：\(error.localizedDescription)"]
+		}
+	}
+
+	func stop() { proc?.interrupt() }
+
+	private func consume(_ data: Data) {
+		guard !data.isEmpty else { return }
+		buffer.append(data)
+		while let nl = buffer.firstIndex(of: 0x0A) {
+			let line = buffer[buffer.startIndex..<nl]
+			buffer.removeSubrange(buffer.startIndex...nl)
+			if let obj = try? JSONSerialization.jsonObject(with: line) as? [String: Any] { handle(obj) }
+		}
+	}
+
+	private func update(_ i: Int, _ body: (inout NodeRow) -> Void) {
+		if let k = rows.firstIndex(where: { $0.id == i }) { body(&rows[k]) }
+	}
+
+	private func handle(_ ev: [String: Any]) {
+		let i = ev["i"] as? Int ?? 0
+		func num(_ k: String) -> Double? { (ev[k] as? NSNumber)?.doubleValue }
+		switch ev["ev"] as? String {
+		case "me":
+			let parts = ["prov", "city", "op"].compactMap { ev[$0] as? String }.filter { !$0.isEmpty }
+			me = (parts.joined(separator: " "), ev["ip"] as? String ?? "")
+			UserDefaults.standard.set(me?.text, forKey: "lastLine")
+			UserDefaults.standard.set(ev["op"] as? String, forKey: "lastOp")
+		case "note":
+			if let m = ev["msg"] as? String { notes.append(m) }
+		case "slot":
+			rows.append(NodeRow(id: i, place: ev["place"] as? String ?? "", op: ev["op"] as? String ?? ""))
+			current = i
+			gauge = 0
+		case "node":
+			update(i) { $0.place = ev["place"] as? String ?? $0.place; $0.rtt = num("rtt") }
+		case "prog":
+			gaugeDir = ev["dir"] as? String ?? "down"
+			gauge = num("mbps") ?? 0
+		case "phase":
+			let v = num("mbps")
+			update(i) {
+				switch ev["dir"] as? String {
+				case "up": $0.up = v
+				case "down1": $0.down1 = v
+				case "up1": $0.up1 = v
+				default: $0.down = v
+				}
+			}
+			gauge = 0
+		case "row":
+			update(i) {
+				$0.place = ev["place"] as? String ?? $0.place
+				let rtt = num("rtt"), d = num("down"), u = num("up")
+				$0.rtt = (rtt ?? -1) >= 0 ? rtt : $0.rtt
+				$0.down = (d ?? -1) >= 0 ? d : nil
+				$0.up = (u ?? -1) >= 0 ? u : nil
+				if let d1 = num("down1") { $0.down1 = d1 >= 0 ? d1 : nil }
+				if let u1 = num("up1") { $0.up1 = u1 >= 0 ? u1 : nil }
+				$0.err = ev["err"] as? String
+				$0.done = true
+			}
+			gauge = 0
+		case "done":
+			for k in rows.indices where !rows[k].done {
+				rows[k].done = true
+				if rows[k].down == nil && rows[k].up == nil { rows[k].err = "已停止" }
+			}
+		default: break
+		}
+	}
+}
+
+// MARK: - 设置
+
+enum Choices {
+	static let ops = [("mine", "只测本机运营商"), ("all", "三网都测"), ("ct", "只测电信"), ("cu", "只测联通"), ("cm", "只测移动")]
+	static let cities = [("auto", "官方推荐节点"), ("default", "北京 · 上海 · 广州"), ("custom", "指定城市…")]
+	static let secs = [("4", "每个方向 4 秒"), ("8", "每个方向 8 秒"), ("15", "每个方向 15 秒")]
+	static let dir = [("both", "下行 + 上行"), ("down", "只测下行"), ("up", "只测上行")]
+	static let streams = [("1", "1 条连接"), ("4", "4 条连接"), ("8", "8 条连接"), ("16", "16 条连接"), ("32", "32 条连接")]
+}
+
+struct Prefs {
+	var ops, cities, custom, secs, dir, streams: String
+	var refresh: Bool
+	var single: Bool
+
+	var summary: String {
+		let o = Choices.ops.first { $0.0 == ops }?.1 ?? ""
+		let c = cities == "custom" ? custom : (Choices.cities.first { $0.0 == cities }?.1 ?? "")
+		return "\(o) · \(c)"
+	}
+
+	func arguments() -> [String] {
+		var a: [String] = []
+		let opCode = ["电信": "ct", "联通": "cu", "移动": "cm"]
+		var o = ["mine": "", "all": "ct,cu,cm", "ct": "ct", "cu": "cu", "cm": "cm"][ops] ?? ""
+		let c: String
+		switch cities {
+		case "default": c = "default"
+		case "custom": c = custom.lowercased().filter { $0.isLetter || $0.isNumber || $0 == "," || $0 == "-" }
+		default: c = ""
+		}
+		if !c.isEmpty {
+			a += ["-c", c]
+			/* 指定城市时 taier 不识别线路，“本机运营商”用上次识别到的 */
+			if ops == "mine" { o = opCode[UserDefaults.standard.string(forKey: "lastOp") ?? ""] ?? "ct,cu,cm" }
+		}
+		if !o.isEmpty { a += ["-o", o] }
+		a += ["-t", secs, "-n", streams]
+		if dir == "down" { a.append("-d") }
+		if dir == "up" { a.append("-u") }
+		if refresh { a.append("-r") }
+		if single && streams != "1" { a.append("-S") }
+		return a
+	}
+}
+
+struct SettingsPanel: View {
+	@AppStorage("ops") var ops = "mine"
+	@AppStorage("cities") var cities = "auto"
+	@AppStorage("custom") var custom = ""
+	@AppStorage("secs") var secs = "4"
+	@AppStorage("dir") var dir = "both"
+	@AppStorage("streams") var streams = "8"
+	@AppStorage("refresh") var refresh = false
+	@AppStorage("single") var single = false
+
+	func picker(_ sel: Binding<String>, _ items: [(String, String)]) -> some View {
+		Picker("", selection: sel) {
+			ForEach(items, id: \.0) { Text($0.1).tag($0.0) }
+		}
+		.labelsHidden()
+		.pickerStyle(.menu)
+		.frame(width: 200, alignment: .leading)
+	}
+
+	var body: some View {
+		VStack(alignment: .leading, spacing: 10) {
+			picker($ops, Choices.ops)
+			picker($cities, Choices.cities)
+			if cities == "custom" {
+				TextField("jiangsu,shanghai", text: $custom)
+					.textFieldStyle(.roundedBorder)
+					.frame(width: 200)
+			}
+			picker($secs, Choices.secs)
+			picker($dir, Choices.dir)
+			picker($streams, Choices.streams)
+			HStack(spacing: 8) {
+				Toggle(isOn: $single) { Image(systemName: "1.circle") }
+					.toggleStyle(.button)
+					.help("加测单线程，与多线程对照")
+				Toggle(isOn: $refresh) { Image(systemName: "arrow.triangle.2.circlepath") }
+					.toggleStyle(.button)
+					.help("下次测速重新识别本机线路")
+			}
+		}
+		.padding(16)
+	}
+}
+
+// MARK: - 仪表
+
+enum Scale {
+	static let ticks: [Double] = [0, 10, 50, 100, 250, 500, 1000, 2500, 5000]
+	static let sweep = 240.0
+
+	static func fraction(_ v: Double) -> Double {
+		guard v > 0 else { return 0 }
+		for i in 0..<(ticks.count - 1) where v < ticks[i + 1] {
+			return (Double(i) + (v - ticks[i]) / (ticks[i + 1] - ticks[i])) / Double(ticks.count - 1)
+		}
+		return 1
+	}
+
+	static func label(_ t: Double) -> String { t >= 1000 ? "\(Int(t / 1000))k" : "\(Int(t))" }
+}
+
+struct Arc: Shape {
+	func path(in r: CGRect) -> Path {
+		var p = Path()
+		let start = 90 + (360 - Scale.sweep) / 2
+		p.addArc(center: CGPoint(x: r.midX, y: r.midY), radius: min(r.width, r.height) / 2,
+		         startAngle: .degrees(start), endAngle: .degrees(start + Scale.sweep), clockwise: false)
+		return p
+	}
+}
+
+struct Gauge: View {
+	var value: Double
+	var up: Bool
+	var single = false
+	let size: CGFloat = 250
+
+	var body: some View {
+		let f = Scale.fraction(value)
+		let c1 = up ? Palette.upDeep : Palette.downDeep
+		let c2 = up ? Palette.up : Palette.down
+		let start = 90 + (360 - Scale.sweep) / 2
+		ZStack {
+			Arc().stroke(Palette.faint, style: StrokeStyle(lineWidth: 16, lineCap: .round))
+			Arc().trim(from: 0, to: f)
+				.stroke(AngularGradient(colors: [c1, c2], center: .center,
+				                        startAngle: .degrees(start), endAngle: .degrees(start + Scale.sweep)),
+				        style: StrokeStyle(lineWidth: 16, lineCap: .round))
+				.shadow(color: c2.opacity(0.55), radius: 10)
+			Circle().fill(Color.white).frame(width: 10, height: 10)
+				.shadow(color: c2, radius: 6)
+				.offset(x: size / 2)
+				.rotationEffect(.degrees(start + Scale.sweep * f))
+				.opacity(f > 0.001 ? 1 : 0)
+			ForEach(Array(Scale.ticks.enumerated()), id: \.offset) { i, t in
+				let a = (start + Scale.sweep * Double(i) / Double(Scale.ticks.count - 1)) * .pi / 180
+				Text(Scale.label(t))
+					.font(.system(size: 11, weight: .medium, design: .rounded))
+					.foregroundStyle(Double(i) / Double(Scale.ticks.count - 1) <= f + 0.0001 ? Color.primary : Palette.dim)
+					.offset(x: cos(a) * (size / 2 - 32), y: sin(a) * (size / 2 - 32))
+			}
+			VStack(spacing: 2) {
+				Text(String(format: value >= 1000 ? "%.0f" : "%.1f", max(value, 0)))
+					.font(.system(size: 44, weight: .light, design: .rounded))
+					.monospacedDigit()
+					.opacity(value > 0 ? 1 : 0.35)
+					.transaction { $0.animation = nil } /* 数字直接换，不做淡入淡出（否则会叠出残影） */
+				HStack(spacing: 5) {
+					Image(systemName: up ? "arrow.up.circle" : "arrow.down.circle")
+					Text("Mbps")
+					if single { Image(systemName: "1.circle.fill") }
+				}
+				.font(.system(size: 13, weight: .medium))
+				.foregroundStyle(c2)
+			}
+			.offset(y: 74)
+		}
+		.frame(width: size, height: size)
+		.animation(.easeOut(duration: 0.45), value: value)
+	}
+}
+
+// MARK: - 玻璃
+
+/// 窗口背景：模糊窗口后面的桌面
+struct BackdropBlur: NSViewRepresentable {
+	func makeNSView(context: Context) -> NSVisualEffectView {
+		let v = NSVisualEffectView()
+		v.material = .popover /* 随系统浅色 / 深色切换 */
+		v.blendingMode = .behindWindow
+		v.state = .active
+		return v
+	}
+	func updateNSView(_ v: NSVisualEffectView, context: Context) {}
+}
+
+/// 把所在窗口设为透明，让背景的毛玻璃透出桌面
+struct ClearWindow: NSViewRepresentable {
+	func makeNSView(context: Context) -> NSView {
+		let v = NSView()
+		DispatchQueue.main.async {
+			guard let w = v.window else { return }
+			w.isOpaque = false
+			w.backgroundColor = .clear
+			w.titlebarAppearsTransparent = true
+			w.isMovableByWindowBackground = true
+		}
+		return v
+	}
+	func updateNSView(_ v: NSView, context: Context) {}
+}
+
+extension View {
+	/// macOS 26+ 用 Liquid Glass，更早的系统用超薄材质
+	@ViewBuilder func glass<S: Shape>(_ shape: S, tint: Color? = nil, interactive: Bool = false) -> some View {
+		if #available(macOS 26.0, *) {
+			let g: Glass = tint.map { Glass.regular.tint($0.opacity(0.18)) } ?? .regular
+			self.glassEffect(interactive ? g.interactive() : g, in: shape)
+		} else {
+			self.background(.ultraThinMaterial, in: shape)
+				.overlay(shape.stroke(Color.white.opacity(0.12), lineWidth: 1))
+		}
+	}
+}
+
+// MARK: - 开始按钮
+
+struct StartButton: View {
+	var action: () -> Void
+	@State private var hover = false
+
+	var body: some View {
+		Button(action: action) {
+			TimelineView(.animation) { tl in
+				let t = tl.date.timeIntervalSinceReferenceDate
+				let breath = (sin(t * 1.6) + 1) / 2
+				ZStack {
+					Circle()
+						.stroke(AngularGradient(colors: [Palette.ring, Palette.ring.opacity(0.25), Palette.ring], center: .center),
+						        lineWidth: 2)
+						.rotationEffect(.degrees(t * 30))
+						.shadow(color: Palette.ring.opacity(0.15 + 0.2 * breath), radius: 10 + 10 * breath)
+					Text("开始")
+						.font(.system(size: 42, weight: .semibold, design: .rounded))
+						.foregroundStyle(Color.primary)
+				}
+				.frame(width: 186, height: 186)
+				.glass(Circle(), interactive: true)
+				.scaleEffect(hover ? 1.03 : 1)
+			}
+		}
+		.buttonStyle(.plain)
+		.onHover { h in withAnimation(.easeOut(duration: 0.2)) { hover = h } }
+		.keyboardShortcut(.defaultAction)
+	}
+}
+
+// MARK: - 主界面
+
+struct Metric: View {
+	var icon: String
+	var unit: String
+	var value: String
+	var tint: Color
+	var active: Bool
+
+	var body: some View {
+		VStack(spacing: 5) {
+			HStack(spacing: 4) {
+				Image(systemName: icon).font(.system(size: 12, weight: .semibold))
+				Text(unit).font(.system(size: 10, weight: .medium)).opacity(0.7)
+			}
+			.foregroundStyle(active ? tint : Palette.dim)
+			Text(value)
+				.font(.system(size: 22, weight: .regular, design: .rounded))
+				.monospacedDigit()
+				.foregroundStyle(Color.primary.opacity(value == "—" ? 0.35 : 1))
+		}
+		.frame(maxWidth: .infinity)
+	}
+}
+
+struct ContentView: View {
+	@StateObject private var engine = Engine()
+	@State private var showSettings = false
+	@AppStorage("ops") var ops = "mine"
+	@AppStorage("cities") var cities = "auto"
+	@AppStorage("custom") var custom = ""
+	@AppStorage("secs") var secs = "4"
+	@AppStorage("dir") var dir = "both"
+	@AppStorage("streams") var streams = "8"
+	@AppStorage("refresh") var refresh = false
+	@AppStorage("lastLine") var lastLine = ""
+	@AppStorage("single") var single = false
+
+	private var prefs: Prefs {
+		Prefs(ops: ops, cities: cities, custom: custom, secs: secs, dir: dir, streams: streams, refresh: refresh, single: single)
+	}
+
+	private func fmt(_ v: Double?, _ digits: Int = 1) -> String {
+		guard let v else { return "—" }
+		return String(format: "%.\(digits)f", v)
+	}
+
+	var body: some View {
+		let r = engine.focus
+		let showStats = engine.running || engine.finished
+		VStack(spacing: 0) {
+			HStack {
+				Spacer()
+				Button { showSettings.toggle() } label: {
+					Image(systemName: "slider.horizontal.3").font(.system(size: 14, weight: .medium))
+						.frame(width: 30, height: 30)
+						.glass(Circle(), interactive: true)
+				}
+				.buttonStyle(.plain)
+				.foregroundStyle(Palette.dim)
+				.disabled(engine.running)
+				.popover(isPresented: $showSettings, arrowEdge: .bottom) { SettingsPanel() }
+			}
+			.frame(height: 34)
+			.padding(.horizontal, 14)
+			.padding(.top, 2)
+
+			VStack(spacing: 8) {
+				HStack {
+					Metric(icon: "arrow.down", unit: "Mbps", value: fmt(r?.down), tint: Palette.down,
+					       active: engine.running && engine.gaugeDir == "down")
+					Metric(icon: "arrow.up", unit: "Mbps", value: fmt(r?.up), tint: Palette.up,
+					       active: engine.running && engine.gaugeDir == "up")
+					Metric(icon: "timer", unit: "ms", value: fmt(r?.rtt), tint: Color.primary, active: false)
+				}
+				if single && streams != "1" {
+					HStack(spacing: 0) {
+						HStack(spacing: 4) {
+							Image(systemName: "1.circle").foregroundStyle(engine.gaugeDir == "down1" && engine.running ? Palette.down : Palette.dim)
+							Text(fmt(r?.down1)).foregroundStyle(Palette.down)
+						}
+						.frame(maxWidth: .infinity)
+						HStack(spacing: 4) {
+							Image(systemName: "1.circle").foregroundStyle(engine.gaugeDir == "up1" && engine.running ? Palette.up : Palette.dim)
+							Text(fmt(r?.up1)).foregroundStyle(Palette.up)
+						}
+						.frame(maxWidth: .infinity)
+						Color.clear.frame(maxWidth: .infinity, maxHeight: 1)
+					}
+					.font(.system(size: 14, design: .rounded))
+					.monospacedDigit()
+				}
+			}
+			.padding(.vertical, 10)
+			.glass(RoundedRectangle(cornerRadius: 18))
+			.padding(.horizontal, 18)
+			.padding(.top, 10)
+			.opacity(showStats ? 1 : 0)
+
+			ZStack {
+				if engine.running {
+					VStack(spacing: 12) {
+						Gauge(value: engine.gauge, up: engine.gaugeDir.hasPrefix("up"), single: engine.gaugeDir.hasSuffix("1"))
+						Group {
+							if let r, r.rtt != nil {
+								Text("\(r.place) \(r.op)").font(.system(size: 13)).foregroundStyle(Palette.dim)
+							} else {
+								ProgressView().controlSize(.small)
+							}
+						}
+						.frame(height: 18)
+						Button { engine.stop() } label: {
+							Image(systemName: "stop.fill").font(.system(size: 12))
+								.frame(width: 34, height: 34)
+								.glass(Circle(), interactive: true)
+						}
+						.buttonStyle(.plain)
+						.foregroundStyle(Palette.dim)
+						.keyboardShortcut(.cancelAction)
+					}
+					.transition(.opacity.combined(with: .scale(scale: 0.92)))
+				} else {
+					StartButton {
+						engine.start(arguments: prefs.arguments())
+						refresh = false
+					}
+					.transition(.opacity.combined(with: .scale(scale: 0.92)))
+				}
+			}
+			.frame(height: 340)
+			.padding(.top, 14)
+			.animation(.spring(response: 0.45, dampingFraction: 0.85), value: engine.running)
+
+			if engine.rows.count > 1 || engine.rows.first?.err != nil {
+				VStack(spacing: 7) {
+					ForEach(engine.rows) { row in
+						HStack(spacing: 8) {
+							Text(row.place).frame(maxWidth: .infinity, alignment: .leading).lineLimit(1)
+							Text(row.op).foregroundStyle(Palette.dim)
+							if let e = row.err {
+								Text(e).foregroundStyle(Palette.dim).frame(width: 170, alignment: .trailing)
+							} else {
+								Text(fmt(row.rtt)).foregroundStyle(Palette.dim).frame(width: 44, alignment: .trailing)
+								Text(fmt(row.down)).foregroundStyle(Palette.down).frame(width: 58, alignment: .trailing)
+								Text(fmt(row.up)).foregroundStyle(Palette.up).frame(width: 58, alignment: .trailing)
+							}
+						}
+						.font(.system(size: 12, design: .rounded))
+						.monospacedDigit()
+					}
+				}
+				.padding(12)
+				.glass(RoundedRectangle(cornerRadius: 16))
+				.padding(.horizontal, 18)
+			}
+
+			Spacer(minLength: 8)
+
+			Button { if !engine.running { showSettings = true } } label: {
+				HStack(spacing: 10) {
+					Image(systemName: "globe.asia.australia")
+						.font(.system(size: 16, weight: .light))
+						.frame(width: 34, height: 34)
+						.glass(Circle())
+					Text(engine.me?.text ?? (lastLine.isEmpty ? "—" : lastLine))
+						.font(.system(size: 15, weight: .medium))
+					if let ip = engine.me?.ip, !ip.isEmpty {
+						Text(ip).font(.system(size: 11)).foregroundStyle(Palette.dim)
+					}
+					Spacer()
+					if !engine.notes.isEmpty {
+						Image(systemName: "info.circle")
+							.foregroundStyle(Palette.dim)
+							.help(engine.notes.joined(separator: "\n"))
+					}
+				}
+				.contentShape(Rectangle())
+			}
+			.buttonStyle(.plain)
+			.padding(.horizontal, 22)
+			.padding(.bottom, 20)
+		}
+		.foregroundStyle(Color.primary)
+		.frame(width: 390, height: 670)
+		.background(
+			ZStack {
+				BackdropBlur()
+				LinearGradient(colors: [Palette.tintTop.opacity(0.55), Palette.tintBottom.opacity(0.72)], startPoint: .top, endPoint: .bottom)
+				RadialGradient(colors: [(engine.gaugeDir.hasPrefix("up") && engine.running ? Palette.up : Palette.down).opacity(engine.running ? 0.12 : 0.05), .clear],
+				               center: .init(x: 0.5, y: 0.45), startRadius: 10, endRadius: 260)
+			}
+			.ignoresSafeArea()
+		)
+		.background(ClearWindow())
+	}
+}
+
+@main
+struct TaierApp: App {
+	@NSApplicationDelegateAdaptor private var delegate: AppDelegate
+
+	var body: some Scene {
+		WindowGroup("三网测速") { ContentView() }
+			.windowStyle(.hiddenTitleBar)
+			.windowResizability(.contentSize)
+	}
+}
+
+final class AppDelegate: NSObject, NSApplicationDelegate {
+	func applicationWillFinishLaunching(_ notification: Notification) {
+		/* 默认跟随系统；调试用：open Taier.app --args -appearance dark|light */
+		switch UserDefaults.standard.string(forKey: "appearance") {
+		case "dark": NSApp.appearance = NSAppearance(named: .darkAqua)
+		case "light": NSApp.appearance = NSAppearance(named: .aqua)
+		default: break
+		}
+	}
+
+	func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
+}

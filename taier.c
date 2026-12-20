@@ -5,7 +5,6 @@
 #include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
-#include <linux/sockios.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <poll.h>
@@ -19,11 +18,20 @@
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
+#ifdef __APPLE__ /* macOS：没有 SOCK_NONBLOCK / MSG_NOSIGNAL / SIOCOUTQ / SO_BINDTODEVICE，换成对应的写法 */
+#include <net/if.h>
+#undef MSG_NOSIGNAL
+#define MSG_NOSIGNAL 0 /* 老系统不支持；已经忽略 SIGPIPE，并对每个连接设了 SO_NOSIGPIPE */
+#undef MSG_TRUNC
+#define MSG_TRUNC 0    /* TCP 不支持丢弃式读取，照常读进缓冲区 */
+#else
+#include <linux/sockios.h>
+#endif
 
 struct node { uint32_t ip; uint16_t port; uint8_t op; };
 #include "nodes.h"
 
-#define VERSION "0.7.0"
+#define VERSION "0.8.0"
 #define MAXS 32
 #define MAXCAND 3
 #define UA_DOWN "Mozilla/5.0 (Windows NT 10.0; WOW64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/100.0.4896.60 Safari/537.36"
@@ -35,7 +43,10 @@ static const char *OPNAME[] = {"电信", "联通", "移动", "教育", "广电",
 static const char *OPCODE[] = {"ct", "cu", "cm", "edu", "cbn", "other"};
 
 static int g_streams = 8, g_tty, g_dir = 3; /* bit0 下行 bit1 上行 */
-static int g_json, g_slot, g_updir; /* -j：每行一个 JSON 事件，给 LuCI 界面用 */
+static int g_json, g_slot; /* -j：每行一个 JSON 事件，给 LuCI 界面用 */
+static int g_single;               /* -S：多线程测完再用 1 条连接测一轮，对照 */
+static const char *g_dirname = "down";
+static double g_s1d = -1, g_s1u = -1; /* 当前节点的单线程结果 */
 static double g_secs = 4, g_warm = 1;
 static const char *g_ifname;
 static volatile sig_atomic_t g_stop;
@@ -89,12 +100,25 @@ static void md5_hex(const char *s, char out[33]) {
 
 /* ---------- 网络小工具 ---------- */
 static int mksock(uint32_t ip, int port) {
+#ifdef __APPLE__
+	int fd = socket(AF_INET, SOCK_STREAM, 0), one = 1;
+	if (fd < 0) return -1;
+	fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONBLOCK);
+	fcntl(fd, F_SETFD, FD_CLOEXEC);
+	setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof one);
+	unsigned idx = g_ifname ? if_nametoindex(g_ifname) : 0;
+	if (g_ifname && (!idx || setsockopt(fd, IPPROTO_IP, IP_BOUND_IF, &idx, sizeof idx) < 0)) {
+		close(fd);
+		return -1;
+	}
+#else
 	int fd = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0), one = 1;
 	if (fd < 0) return -1;
 	if (g_ifname && setsockopt(fd, SOL_SOCKET, SO_BINDTODEVICE, g_ifname, strlen(g_ifname) + 1) < 0) {
 		close(fd);
 		return -1;
 	}
+#endif
 	setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
 	struct sockaddr_in a = {.sin_family = AF_INET, .sin_port = htons(port), .sin_addr.s_addr = htonl(ip)};
 	if (connect(fd, (struct sockaddr *)&a, sizeof a) < 0 && errno != EINPROGRESS) {
@@ -221,7 +245,12 @@ struct st { int fd, st, off, hl, fails; long long cur; char h[1024]; };
 
 static long long unacked(int fd) {
 	int q = 0;
+#ifdef __APPLE__
+	socklen_t l = sizeof q; /* 发送缓冲里还没被确认的字节 */
+	return getsockopt(fd, SOL_SOCKET, SO_NWRITE, &q, &l) == 0 && q > 0 ? q : 0;
+#else
 	return ioctl(fd, SIOCOUTQ, &q) == 0 && q > 0 ? q : 0;
+#endif
 }
 
 static long long conn_bytes(struct st *s, int up) {
@@ -262,7 +291,7 @@ static void note(const char *msg) {
 
 static void progress(const char *tag, double mbps) {
 	if (g_json) {
-		printf("{\"ev\":\"prog\",\"i\":%d,\"dir\":\"%s\",\"mbps\":%.2f}\n", g_slot, g_updir ? "up" : "down", mbps);
+		printf("{\"ev\":\"prog\",\"i\":%d,\"dir\":\"%s\",\"mbps\":%.2f}\n", g_slot, g_dirname, mbps);
 		fflush(stdout);
 	}
 	if (g_tty) fprintf(stderr, "\r\033[K  %s %8.2f Mbps", tag, mbps);
@@ -395,6 +424,7 @@ static void print_row(const char *place, int op, double rtt, double dn, double u
 		printf(",");
 		jstr("op", op >= 0 ? OPNAME[op] : "");
 		printf(",\"rtt\":%.1f,\"down\":%.2f,\"up\":%.2f", err ? -1 : rtt, err ? -1 : dn, err ? -1 : upv);
+		if (g_single && !err) printf(",\"down1\":%.2f,\"up1\":%.2f", g_s1d, g_s1u);
 		if (err) printf(","), jstr("err", err);
 		printf("}\n");
 		fflush(stdout);
@@ -408,6 +438,8 @@ static void print_row(const char *place, int op, double rtt, double dn, double u
 	printf(rtt >= 0 ? " %7.1f ms" : "          -", rtt);
 	if (g_dir & 1) printf(dn >= 0 ? " %10.2f" : "        失败", dn);
 	if (g_dir & 2) printf(upv >= 0 ? " %10.2f" : "        失败", upv);
+	if (g_single && (g_dir & 1)) printf(g_s1d >= 0 ? " %10.2f" : "        失败", g_s1d);
+	if (g_single && (g_dir & 2)) printf(g_s1u >= 0 ? " %10.2f" : "        失败", g_s1u);
 	printf("\n");
 	fflush(stdout);
 }
@@ -417,6 +449,8 @@ static void print_header(void) {
 	printf("节点%19s运营商       延迟", "");
 	if (g_dir & 1) printf("  下行 Mbps");
 	if (g_dir & 2) printf("  上行 Mbps");
+	if (g_single && (g_dir & 1)) printf("  单线下行");
+	if (g_single && (g_dir & 2)) printf("  单线上行");
 	printf("\n");
 	fflush(stdout);
 }
@@ -474,8 +508,17 @@ static void test_slot(const char *const *places, int op, const struct node *cand
 		}
 		char tag[64];
 		double dn = -1, up = -1;
-		if (g_dir & 1) { snprintf(tag, sizeof tag, "%s %s 下行", place, op >= 0 ? OPNAME[op] : ""); g_updir = 0; dn = phase(ip, port, key, 0, tag); phase_done("down", dn); }
-		if ((g_dir & 2) && !g_stop) { snprintf(tag, sizeof tag, "%s %s 上行", place, op >= 0 ? OPNAME[op] : ""); g_updir = 1; up = phase(ip, port, key, 1, tag); phase_done("up", up); }
+		const char *on = op >= 0 ? OPNAME[op] : "";
+		g_s1d = g_s1u = -1;
+		if (g_dir & 1) { snprintf(tag, sizeof tag, "%s %s 下行", place, on); g_dirname = "down"; dn = phase(ip, port, key, 0, tag); phase_done("down", dn); }
+		if ((g_dir & 2) && !g_stop) { snprintf(tag, sizeof tag, "%s %s 上行", place, on); g_dirname = "up"; up = phase(ip, port, key, 1, tag); phase_done("up", up); }
+		if (g_single) { /* 单线程对照：同一个排队名额，1 条连接 */
+			int keep = g_streams;
+			g_streams = 1;
+			if ((g_dir & 1) && !g_stop) { snprintf(tag, sizeof tag, "%s %s 单线下行", place, on); g_dirname = "down1"; g_s1d = phase(ip, port, key, 0, tag); phase_done("down1", g_s1d); }
+			if ((g_dir & 2) && !g_stop) { snprintf(tag, sizeof tag, "%s %s 单线上行", place, on); g_dirname = "up1"; g_s1u = phase(ip, port, key, 1, tag); phase_done("up1", g_s1u); }
+			g_streams = keep;
+		}
 		release(ip, port, key);
 		g_held_key[0] = 0;
 		if (g_stop) return;
@@ -578,7 +621,7 @@ static uint32_t resolve(const char *host) {
 	}
 	q[ql++] = 0, q[ql++] = 0, q[ql++] = 1, q[ql++] = 0, q[ql++] = 1;
 	for (int i = 0; i < nn; i++) {
-		int fd = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+		int fd = socket(AF_INET, SOCK_DGRAM, 0);
 		struct sockaddr_in sa = {.sin_family = AF_INET, .sin_port = htons(53), .sin_addr.s_addr = ns[i]};
 		struct pollfd pf = {fd, POLLIN, 0};
 		int n = -1;
@@ -919,13 +962,14 @@ static void usage(void) {
 	       "  -d / -u   只测下行 / 只测上行\n"
 	       "  -I 网卡   绑定出口网卡（多 WAN 时用）\n"
 	       "  -l        列出内置节点\n"
+	       "  -S        多线程测完再用 1 条连接测一轮（单线程对照）\n"
 	       "  -j        每行输出一个 JSON 事件（给 LuCI 界面用）\n", MAXS);
 }
 
 int main(int argc, char **argv) {
 	const char *cities = NULL, *ops = "ct,cu,cm", *direct = NULL;
 	int opt, list = 0, autosel = 0, refresh = 0, ops_given = 0;
-	while ((opt = getopt(argc, argv, "c:o:s:n:t:w:duI:arjlh")) != -1) {
+	while ((opt = getopt(argc, argv, "c:o:s:n:t:w:duI:arjSlh")) != -1) {
 		switch (opt) {
 		case 'c': cities = optarg; break;
 		case 'o': ops = optarg, ops_given = 1; break;
@@ -938,6 +982,7 @@ int main(int argc, char **argv) {
 		case 'I': g_ifname = optarg; break;
 		case 'a': autosel = 1; break;
 		case 'r': refresh = 1; break;
+		case 'S': g_single = 1; break;
 		case 'j': g_json = 1; break;
 		case 'l': list = 1; break;
 		default: usage(); return opt == 'h' ? 0 : 2;

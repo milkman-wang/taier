@@ -5,7 +5,7 @@ OpenWrt 上用的轻量三网测速工具：对信通院「全球网测」（Glo
 - 纯 C 单文件，单线程 poll，无 TLS、无第三方依赖，musl 静态编译，70–130 KB
 - 默认自动识别本机线路，只测自己的运营商，按全球网测官方推荐选节点（本市优先）
 - 提供 aarch64 / x86_64 / armv7 / armv5 / mipsel / mips / riscv64 二进制，以及 opkg 用的 ipk 和 OpenWrt 25 起用的 apk
-- 附带 LuCI 界面 luci-app-taier（服务 → 三网测速）
+- 附带 LuCI 界面 luci-app-taier（服务 → 三网测速），以及原生 macOS App
 
 ```
 $ taier
@@ -79,6 +79,7 @@ taier -l                      # 列出内置节点
 | `-d` / `-u` | 只测下行 / 只测上行 |
 | `-I 网卡` | 绑定出口网卡 |
 | `-l` | 列出内置节点 |
+| `-S` | 多线程测完再用 1 条连接测一轮，单线程对照 |
 | `-j` | 每行输出一个 JSON 事件（LuCI 界面用） |
 
 ## 工作方式
@@ -98,6 +99,16 @@ taier -l                      # 列出内置节点
 ## LuCI 界面
 
 `luci-app-taier/` 是一个 JS 视图加 rpcd 插件：`luci.taier` 的 `start` 在后台跑 `taier -j`，输出写进 `/tmp/taier-luci.log`；页面每秒调用 `status` 增量读取事件并刷新表格，`stop` 发 SIGINT（taier 会先释放排队名额再退出）。界面选项存在浏览器 localStorage 里。
+
+## macOS App
+
+`macos/` 是 SwiftUI 写的原生界面（macOS 14+，arm64 / x86_64 通用），内置同一份 taier.c 编译的引擎，读 `-j` 事件驱动界面：毛玻璃窗口跟随系统浅色 / 深色，弧形仪表实时显示读数，可选单线程对照。
+
+```sh
+sh macos/build.sh        # 生成 macos/build/Taier.app（需要 Xcode 命令行工具）
+```
+
+App 只做了 ad-hoc 签名，从网上下载后第一次打开需要在「系统设置 → 隐私与安全性」里允许，或执行 `xattr -cr Taier.app`。
 
 ## 构建
 

@@ -58,7 +58,7 @@ static void ep_host(const struct ep *e, char *b, size_t n) {
 	snprintf(b, n, e->v6 ? "[%s]:%d" : "%s:%d", ep_addr(e, a, sizeof a), e->port);
 }
 
-#define VERSION "0.9.0"
+#define VERSION "0.9.1"
 #define MAXS 32
 #define MAXCAND 3
 #define UA_DOWN "Mozilla/5.0 (Windows NT 10.0; WOW64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/100.0.4896.60 Safari/537.36"
@@ -902,7 +902,14 @@ static void run_auto(const short *sel, int ns, int *oporder, int nop, int whole,
 	const char *prov = NULL;
 	char info[160] = "", miss[64] = "";
 	for (int i = 0; i < 5; i++) g_ol[i].n = -1;
-	if (whole && !refresh && cache_load() == 0) {
+	int hit = whole && !refresh && cache_load() == 0;
+	if (!hit && whole && !refresh && g_v6) { /* v6 还没有缓存：线路识别和 IP 版本无关，借用 v4 缓存里的结果 */
+		g_cache = CACHE_PATH;
+		hit = cache_load() == 0;
+		g_cache = "/tmp/taier6.cache";
+		for (int i = 0; i < 5; i++) g_ol[i].n = -1; /* 推荐列表要按 v6 重新拉 */
+	}
+	if (hit) {
 		ok = 1;
 		snprintf(info, sizeof info, "%s %s %s", g_prov_cn, g_city_cn, g_myop >= 0 && g_myop < 5 ? OPCN[g_myop] : "");
 	} else {
@@ -948,11 +955,14 @@ static void run_auto(const short *sel, int ns, int *oporder, int nop, int whole,
 		snprintf(m, sizeof m, "%s的官方推荐节点拿不到或都连不上，改用内置节点就近选", miss);
 		note(m);
 	}
-	int np = 0, nt = 0;
+	for (int round = 0; round < 2 && !g_stop; round++) { /* 第二轮：本省节点都连不上的运营商，扩到全国就近选 */
+	int np = 0, nt = 0, need = 0;
+	for (int oi = 0; oi < nop; oi++) need |= !ncand[oi];
+	if (!need) break;
 	for (int oi = 0; oi < nop; oi++) {
 		if (ncand[oi]) continue;
 		int o = oporder[oi], local = 0;
-		for (int pass = 0; pass < 2 && !local; pass++) {
+		for (int pass = round; pass < 2 && !local; pass++) {
 			if (g_v6) { /* v6 内置表按中文省名匹配本省 */
 				if (pass == 0 && !*g_prov_cn) continue;
 				for (int k = 0; k < NNODE6 && np < NPOOL; k++) {
@@ -997,6 +1007,7 @@ static void run_auto(const short *sel, int ns, int *oporder, int nop, int whole,
 			for (int i = 0; i < ncand[oi]; i++)
 				cands[oi][i] = pool[id[i]], snprintf(names[oi][i], 40, "%s", pname[id[i]]);
 		}
+	}
 	}
 	print_header();
 	for (int oi = 0; oi < nop && !g_stop; oi++) {

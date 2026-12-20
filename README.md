@@ -1,0 +1,90 @@
+# taier
+
+OpenWrt 上用的轻量三网测速工具：对信通院「全球网测」（GlobalSpeed）的电信、联通、移动节点做多流 HTTP 下行 / 上行测速。
+
+- 纯 C 单文件，单线程 poll，无 TLS、无第三方依赖，musl 静态编译，70–130 KB
+- 默认自动识别本机线路，只测自己的运营商，按全球网测官方推荐选节点（本市优先）
+- 提供 aarch64 / x86_64 / armv7 / armv5 / mipsel / mips / riscv64 二进制和 opkg ipk
+
+```
+$ taier
+本机 203.0.113.10  江苏 南京 联通
+节点                   运营商       延迟  下行 Mbps  上行 Mbps
+南京                   联通       2.9 ms     362.25      48.61
+```
+
+## 安装
+
+从 [Releases](../../releases) 下载对应架构的 ipk（`opkg print-architecture` 查看路由器架构）：
+
+```sh
+opkg install /tmp/taier_*.ipk      # 装到 /usr/bin/taier
+opkg remove taier                  # 卸载
+```
+
+不用 opkg 的系统（如 OpenWrt 25 起的 apk）直接下载 `taier-<架构>` 二进制，`chmod +x` 后运行即可。
+
+## 用法
+
+```
+taier                         # 只测本机运营商（自动选点）
+taier -o ct,cu,cm             # 三网都测，本机运营商排第一
+taier -r                      # 重新识别线路、刷新推荐节点缓存
+taier -c default              # 固定测北京 / 上海 / 广州 × 三网
+taier -c jiangsu -o cu        # 江苏全部城市的联通
+taier -c jiangsu -a           # 江苏范围内各运营商挑最近的
+taier -s 61.135.214.54:65499  # 直接测某个节点
+taier -I pppoe-wan            # 多 WAN 时指定出口
+taier -l                      # 列出内置节点
+```
+
+| 参数 | 说明 |
+|---|---|
+| `-c 城市` | 逗号分隔：`-l` 里的 id、省份前缀（`jiangsu`）、城市名（`nanjing`）、`all`、`default` |
+| `-a` | 配合 `-c`，在这些城市里自动挑最近的节点 |
+| `-o 运营商` | `ct` `cu` `cm` `edu` `cbn` `other` 或 `all`；默认只测本机运营商，识别失败或用 `-c` 时为 `ct,cu,cm` |
+| `-r` | 重新识别线路、刷新缓存 |
+| `-s IP:端口` | 直接测指定节点 |
+| `-n 流数` | 并发连接数，默认 8（1–32） |
+| `-t 秒` / `-w 秒` | 每个方向计时秒数（默认 4）/ 不计入结果的预热秒数（默认 1） |
+| `-d` / `-u` | 只测下行 / 只测上行 |
+| `-I 网卡` | 绑定出口网卡 |
+| `-l` | 列出内置节点 |
+
+## 工作方式
+
+**选点**：向全球网测控制服务器查询本机出口的省市和运营商，再取该运营商的官方推荐节点列表（本市排第一）。整份列表并发 TCP 握手一遍，按推荐顺序取前 3 个能连上的，依次尝试（排队被拒或连不上就换下一个）。部分节点只在本运营商网内开放（如广东移动的 9443 端口节点），跨网测时会在这一步被筛掉。
+
+拿不到推荐列表时，改用编进程序的节点表（253 个城市、603 个节点）：优先本省，按握手延迟就近选，并在输出里注明。
+
+**缓存**：控制服务器对单个 IP 限频较严，短时间请求十来次就会被暂时拒绝（测速节点本身不受影响）。因此识别结果和推荐列表缓存在 `/tmp/taier.cache`，3 天内不再请求；首次运行只请求 2 次。识别失败后 30 分钟内不重试。
+
+**测速**：先向节点申请排队名额（`/speed/dovalid`），再开多条 HTTP/1.1 连接下载 `/speed/File(1G).dl`、上传到 `/speed/doAnalsLoad.do`，结束后释放名额（Ctrl-C 也会先释放再退出）。
+
+- 下行用 `recv(MSG_TRUNC)` 在内核里直接丢弃数据，不拷贝到用户态，弱 CPU 也能测满千兆以上。
+- 上行按「已发送 − `SIOCOUTQ` 未确认字节」计数，是对端实际收到的量，不受发送缓冲影响；结束时用 `SO_LINGER 0` 直接 RST，避免残留缓冲继续占用上行、干扰下一个节点。
+- 延迟取 5 次 TCP 握手的中位数。
+
+## 构建
+
+需要 [zig](https://ziglang.org/)（用作交叉编译器）：
+
+```sh
+sh build.sh       # 编译全部架构到 dist/
+sh mkipk.sh       # 打 ipk 到 ipk/；也可只打指定架构：sh mkipk.sh aarch64_cortex-a53
+```
+
+更新内置节点表：用 [Lowendaff/bench_data](https://github.com/Lowendaff/bench_data) 最新的 `servers/taier.json` 替换本目录的 `taier.json`，运行 `python3 gen_nodes.py taier.json` 生成 `nodes.h` 后重新构建。
+
+程序刻意不使用 malloc（不用 stdio 读文件、`scanf`、`getaddrinfo`，自带极简 DNS 解析），否则在 armv5 上会因缺少原子操作而无法链接。
+
+## 致谢与声明
+
+- 协议和测速方法参考 [Lowendaff/lowendaff_bench](https://github.com/Lowendaff/lowendaff_bench)（`network.taier`）和 [MiaM1ku/taierspeedtest](https://github.com/MiaM1ku/taierspeedtest)。
+- 内置节点表 `taier.json` 来自 [Lowendaff/bench_data](https://github.com/Lowendaff/bench_data)（MIT，见 [THIRD_PARTY_NOTICES](THIRD_PARTY_NOTICES)）。
+
+本项目是基于公开逆向成果的非官方工具，与中国信息通信研究院及全球网测无关。官方协议变更后可能失效。请勿高频或批量调用，以免给测速节点和控制服务器造成负担。
+
+## 许可证
+
+[MIT](LICENSE)
